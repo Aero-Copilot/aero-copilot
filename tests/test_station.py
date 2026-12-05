@@ -1,0 +1,159 @@
+"""地面站状态机测试：正常流转、ack 超时、拒绝、FOLLOW 失败。"""
+
+import unittest
+
+from ground_station.comm import TaskDispatchResult
+from ground_station.models import GroundState, Message, TaskState
+from ground_station.parser import CommandParser
+from ground_station.station import GroundStation
+
+
+class FakeComm:
+    def __init__(self, result):
+        self.result = result
+        self.sent = []
+        self.on_status = None
+        self.on_heartbeat = None
+        self.on_link_change = None
+        self.local_state = "IDLE"
+
+    def sendTask(self, task):
+        self.sent.append(task)
+        return self.result
+
+    def isLinkUp(self):
+        return True
+
+
+class FakeVoice:
+    def __init__(self, answers=None):
+        self.spoken = []
+        self.answers = list(answers or [])
+        self.at_eof = False
+
+    def speak(self, text, block=False):
+        self.spoken.append(text)
+
+    def ask_confirmation(self, prompt):
+        return self.answers.pop(0) if self.answers else True
+
+    def startCapture(self):
+        pass
+
+    def stopCapture(self):
+        pass
+
+    def recognize(self, timeout=0.2):
+        return None
+
+
+def ok_result():
+    return TaskDispatchResult(seq=1, acked=True, accepted=True, code=0, reason="")
+
+
+def status_message(task_id, state, seq=1, phase=None, error_code=0):
+    payload = {
+        "state": state,
+        "pose": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": 1.2,
+            "timestamp": 1764835201200,
+            "distance": -1.0,
+            "yaw_error": 0.0,
+        },
+        "battery": 86.5,
+        "error_code": error_code,
+    }
+    if phase:
+        payload["phase"] = phase
+    return Message.build("status", task_id, seq, payload)
+
+
+def make_station(result=None, answers=None):
+    comm = FakeComm(result or ok_result())
+    voice = FakeVoice(answers)
+    parser = CommandParser()
+    station = GroundStation(comm, voice, parser, auto_confirm=True)
+    return station, comm, voice
+
+
+class TestGroundStationFlow(unittest.TestCase):
+    def test_takeoff_flow_idle_to_patrol(self):
+        station, comm, voice = make_station()
+        station.handleText("起飞一米二")
+
+        self.assertEqual(len(comm.sent), 1)
+        self.assertEqual(station.state, GroundState.FLYING)
+        task = station.current_task
+        self.assertIsNotNone(task)
+        self.assertEqual(task.state, TaskState.ACCEPTED)
+
+        station.processStatus(status_message(task.task_id, TaskState.RUNNING, seq=2))
+        self.assertEqual(station.state, GroundState.FLYING)
+        self.assertAlmostEqual(station.pose.z, 1.2)
+
+        station.processStatus(status_message(task.task_id, TaskState.SUCCEEDED, seq=3))
+        self.assertEqual(station.state, GroundState.PATROL)
+        self.assertIsNone(station.current_task)
+        self.assertEqual(station.last_task.state, TaskState.SUCCEEDED)
+        self.assertIn("起飞已执行", voice.spoken)
+
+    def test_ack_timeout_returns_idle(self):
+        timeout = TaskDispatchResult(seq=1, acked=False, accepted=False, code=None, reason="ack timeout")
+        station, comm, voice = make_station(timeout)
+        station.handleText("起飞一米二")
+
+        self.assertEqual(station.state, GroundState.IDLE)
+        self.assertIsNone(station.current_task)
+        self.assertEqual(comm.sent[0].state, TaskState.TIMEOUT)
+        self.assertIn("指令未送达", voice.spoken)
+
+    def test_rejected_task_returns_idle(self):
+        rejected = TaskDispatchResult(seq=1, acked=True, accepted=False, code=4002, reason="bad height")
+        station, comm, voice = make_station(rejected)
+        station.handleText("起飞一米二")
+
+        self.assertEqual(station.state, GroundState.IDLE)
+        self.assertEqual(comm.sent[0].state, TaskState.FAILED)
+        self.assertTrue(any("拒绝" in text for text in voice.spoken))
+
+    def test_landing_flow_and_phase(self):
+        station, comm, voice = make_station()
+        station.handleText("降落到七号码")
+        self.assertEqual(station.state, GroundState.LANDING)
+
+        task = station.current_task
+        station.processStatus(
+            status_message(task.task_id, TaskState.RUNNING, seq=2, phase="ALIGN")
+        )
+        self.assertEqual(station.state, GroundState.LANDING)
+        self.assertEqual(station.landing_phase.value, "ALIGN")
+
+        station.processStatus(status_message(task.task_id, TaskState.SUCCEEDED, seq=3))
+        self.assertEqual(station.state, GroundState.IDLE)
+        self.assertIn("降落完成", voice.spoken)
+
+    def test_follow_flow_and_lost_target(self):
+        station, comm, voice = make_station()
+        station.handleText("跟着我")
+        self.assertEqual(station.state, GroundState.FOLLOWING)
+
+        task = station.current_task
+        station.processStatus(status_message(task.task_id, TaskState.RUNNING, seq=2))
+        station.processStatus(
+            status_message(task.task_id, TaskState.FAILED, seq=3, error_code=5101)
+        )
+        self.assertEqual(station.state, GroundState.IDLE)
+        self.assertTrue(any("跟随目标丢失" in text for text in voice.spoken))
+
+    def test_unknown_command_does_not_send(self):
+        station, comm, voice = make_station()
+        station.handleText("来一段音乐")
+        self.assertEqual(comm.sent, [])
+        self.assertEqual(station.state, GroundState.IDLE)
+        self.assertIn("没听懂，请再说一次", voice.spoken)
+
+
+if __name__ == "__main__":
+    unittest.main()

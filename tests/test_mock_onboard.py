@@ -1,0 +1,69 @@
+"""假机载端测试：非法任务拒绝、重复任务只补 ack。"""
+
+import unittest
+
+from ground_station.mock_onboard import MockOnboard
+from ground_station.models import AckCode, Message, TaskType
+
+
+def task_message(task_id=1001, seq=1, task_type="TAKEOFF", params=None):
+    return Message.build(
+        "task",
+        task_id,
+        seq,
+        {"task_type": task_type, "params": params if params is not None else {"height_m": 1.2}},
+    )
+
+
+class TestMockOnboardValidation(unittest.TestCase):
+    def test_invalid_params_rejected_4002(self):
+        task, code, reason = MockOnboard.validateTask(
+            task_message(params={"height_m": 5.0})
+        )
+        self.assertIsNone(task)
+        self.assertEqual(code, int(AckCode.BAD_PARAMS))
+        self.assertIn("height_m", reason)
+
+    def test_unsupported_type_rejected_4001(self):
+        task, code, _ = MockOnboard.validateTask(task_message(task_type="HOVER"))
+        self.assertIsNone(task)
+        self.assertEqual(code, int(AckCode.UNSUPPORTED))
+
+    def test_valid_follow_gets_defaults(self):
+        task, code, reason = MockOnboard.validateTask(
+            task_message(task_type="FOLLOW", params={})
+        )
+        self.assertIsNotNone(task)
+        self.assertEqual(code, int(AckCode.OK))
+        self.assertEqual(task.task_type, TaskType.FOLLOW)
+        self.assertAlmostEqual(task.params["follow_distance_m"], 1.5)
+        self.assertEqual(reason, "")
+
+    def test_duplicate_task_only_acks_again(self):
+        mock = MockOnboard(time_scale=0.01)
+        sent = []
+        mock._send_raw = lambda data: sent.append(Message.decode(data)) or True
+        message = task_message()
+
+        mock._handle_task(message)
+        mock._handle_task(message)
+        mock.stop()
+
+        acks = [item for item in sent if item.msg_type == "ack"]
+        self.assertEqual(len(acks), 2)
+        self.assertEqual({item.seq for item in acks}, {1})
+        self.assertTrue(all(item.payload["accepted"] for item in acks))
+
+    def test_busy_rejects_new_task_4003(self):
+        mock = MockOnboard()
+        mock._task = object()  # 模拟正在执行
+        sent = []
+        mock._send_raw = lambda data: sent.append(Message.decode(data)) or True
+
+        mock._handle_task(task_message(task_id=1002, seq=2))
+        self.assertEqual(sent[0].payload["code"], int(AckCode.BUSY))
+        self.assertFalse(sent[0].payload["accepted"])
+
+
+if __name__ == "__main__":
+    unittest.main()

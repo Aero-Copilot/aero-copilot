@@ -1,0 +1,395 @@
+"""协议数据模型与消息信封。
+
+严格对齐契约 §1–§4、§6：
+- 公共信封：protocol_version / msg_type / task_id / seq / ts / payload
+- TaskType 含 FOLLOW（契约 §6.1 建议新增）
+- MissionTask.isValid() 等价于机载侧的参数校验
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from dataclasses import dataclass, field
+from enum import Enum, IntEnum
+from typing import Any, Dict, Optional, Tuple
+
+PROTOCOL_VERSION = "1.0"
+MAX_LINE_BYTES = 4096  # 契约：单行 ≤ 4 KB
+
+
+def now_ms() -> int:
+    """Unix 毫秒（发送端时钟）。"""
+    return int(time.time() * 1000)
+
+
+class ProtocolError(Exception):
+    """信封缺字段 / 类型错误 / 超长行。"""
+
+
+class UnsupportedTaskType(ValueError):
+    """机载侧：任务类型不支持 → ack 4001。"""
+
+    code = 4001
+
+
+class InvalidParams(ValueError):
+    """机载侧：参数缺失/越界 → ack 4002。"""
+
+    code = 4002
+
+
+class TaskType(str, Enum):
+    TAKEOFF = "TAKEOFF"
+    TURN = "TURN"
+    BACK = "BACK"
+    LAND = "LAND"
+    FOLLOW = "FOLLOW"  # 契约 §6.1 建议新增
+
+
+class TaskState(IntEnum):
+    """契约 §4：任务状态（地面 + 机载共用）。"""
+
+    PENDING = 0
+    ACCEPTED = 1
+    RUNNING = 2
+    SUCCEEDED = 3
+    FAILED = 4
+    TIMEOUT = 5
+    CANCELED = 6
+
+
+class GroundState(str, Enum):
+    IDLE = "IDLE"
+    ARMED = "ARMED"
+    TARGET = "TARGET"
+    FLYING = "FLYING"
+    PATROL = "PATROL"
+    FOLLOWING = "FOLLOWING"
+    LANDING = "LANDING"
+
+
+class LandingPhase(str, Enum):
+    """契约 §6.2：仅 LAND 时出现在 status.payload.phase。"""
+
+    CLIMB = "CLIMB"
+    ALIGN = "ALIGN"
+    DESCENT = "DESCENT"
+    TOUCH = "TOUCH"
+
+
+class MsgType(str, Enum):
+    TASK = "task"
+    ACK = "ack"
+    STATUS = "status"
+    HEARTBEAT = "heartbeat"
+
+
+class AckCode(IntEnum):
+    OK = 0
+    UNSUPPORTED = 4001
+    BAD_PARAMS = 4002
+    BUSY = 4003
+    LOW_BATTERY = 4004
+
+
+class ErrorCode(IntEnum):
+    OK = 0
+    TAKEOFF_FAILED = 5001
+    POSITION_FAILED = 5002
+    VISUAL_LOST = 5003
+    TOUCH_FAILED = 5004
+    FOLLOW_LOST = 5101
+    UNKNOWN = 5999
+
+
+@dataclass(frozen=True)
+class ParamSpec:
+    required: bool
+    min: Optional[float] = None
+    max: Optional[float] = None
+    default: Optional[float] = None
+
+
+# 契约 §3 + §6.1，键名固定，不得自造。
+TASK_PARAMS: Dict[TaskType, Dict[str, ParamSpec]] = {
+    TaskType.TAKEOFF: {
+        "height_m": ParamSpec(True, 0.3, 3.0),
+    },
+    TaskType.TURN: {
+        "angle_deg": ParamSpec(True, -180.0, 180.0),
+    },
+    TaskType.BACK: {
+        "distance_m": ParamSpec(True, 0.2, 5.0),
+    },
+    TaskType.LAND: {
+        "marker_id": ParamSpec(True, 1.0, 99.0),
+        "max_descent_mps": ParamSpec(False, 0.1, 1.0, 0.3),
+    },
+    TaskType.FOLLOW: {
+        # 契约表写「必填 是 / 默认 1.5」，实现上缺省即填 1.5，避免演示时误拒。
+        "follow_distance_m": ParamSpec(False, 0.8, 3.0, 1.5),
+        "follow_speed_mps": ParamSpec(False, 0.2, 1.0, 0.5),
+        "height_m": ParamSpec(False, 0.5, 2.0, 1.0),
+        "lost_timeout_s": ParamSpec(False, 1.0, 10.0, 3.0),
+    },
+}
+
+# 契约 §5：执行超时。FOLLOW 持续执行，无固定超时（0 表示不设）。
+DEFAULT_TIMEOUT_S: Dict[TaskType, float] = {
+    TaskType.TAKEOFF: 30.0,
+    TaskType.TURN: 15.0,
+    TaskType.BACK: 30.0,
+    TaskType.LAND: 90.0,
+    TaskType.FOLLOW: 0.0,
+}
+
+
+@dataclass
+class Pose:
+    x: float = 0.0
+    y: float = 0.0
+    z: float = 0.0
+    timestamp: int = field(default_factory=now_ms)
+    distance: float = -1.0  # 无目标填 -1
+    yaw_error: float = 0.0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "x": self.x,
+            "y": self.y,
+            "z": self.z,
+            "timestamp": self.timestamp,
+            "distance": self.distance,
+            "yaw_error": self.yaw_error,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "Pose":
+        return cls(
+            x=float(data.get("x", 0.0)),
+            y=float(data.get("y", 0.0)),
+            z=float(data.get("z", 0.0)),
+            timestamp=int(data.get("timestamp", 0)),
+            distance=float(data.get("distance", -1.0)),
+            yaw_error=float(data.get("yaw_error", 0.0)),
+        )
+
+
+@dataclass
+class MissionTask:
+    task_id: int
+    task_type: TaskType
+    params: Dict[str, float] = field(default_factory=dict)
+    source_text: str = ""
+    timeout_s: float = 0.0
+    confirmed: bool = False
+    state: TaskState = TaskState.PENDING
+
+    # ---------- 校验 ----------
+
+    def validate(self) -> Tuple[bool, str]:
+        """返回 (是否合法, 原因)。不合法时原因可直接写进 ack.reason。"""
+        if isinstance(self.task_id, bool) or not isinstance(self.task_id, int):
+            return False, "task_id must be int"
+        if not (1 <= self.task_id <= 2147483647):
+            return False, "task_id out of range"
+
+        if not isinstance(self.task_type, TaskType):
+            return False, "unsupported task_type"
+
+        specs = TASK_PARAMS.get(self.task_type, {})
+        params = self.params or {}
+        for name, spec in specs.items():
+            if name not in params:
+                if spec.required:
+                    return False, "missing params.%s" % name
+                continue
+            value = params[name]
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                return False, "params.%s must be number" % name
+            if spec.min is not None and value < spec.min:
+                return False, "params.%s < %s" % (name, spec.min)
+            if spec.max is not None and value > spec.max:
+                return False, "params.%s > %s" % (name, spec.max)
+
+        if self.task_type is TaskType.LAND and "marker_id" in params:
+            marker = float(params["marker_id"])
+            if abs(marker - round(marker)) > 1e-6:
+                return False, "params.marker_id must be integer"
+        return True, ""
+
+    def isValid(self) -> bool:
+        """契约同名方法。"""
+        return self.validate()[0]
+
+    # ---------- 便捷方法 ----------
+
+    def with_defaults(self) -> "MissionTask":
+        """补齐可选参数默认值；LAND marker_id 按契约取整。"""
+        specs = TASK_PARAMS.get(self.task_type, {})
+        params = dict(self.params or {})
+        for name, spec in specs.items():
+            if name not in params and spec.default is not None:
+                params[name] = float(spec.default)
+        if self.task_type is TaskType.LAND and "marker_id" in params:
+            params["marker_id"] = float(round(float(params["marker_id"])))
+        return MissionTask(
+            task_id=self.task_id,
+            task_type=self.task_type,
+            params=params,
+            source_text=self.source_text,
+            timeout_s=self.timeout_s,
+            confirmed=self.confirmed,
+            state=self.state,
+        )
+
+    def effective_timeout(self) -> float:
+        """任务超时秒数；0 表示不设超时（FOLLOW）。"""
+        if self.timeout_s and self.timeout_s > 0:
+            return float(self.timeout_s)
+        return float(DEFAULT_TIMEOUT_S.get(self.task_type, 0.0))
+
+    def to_payload(self) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "task_type": self.task_type.value,
+            "params": dict(self.params),
+        }
+        if self.source_text:
+            payload["source_text"] = self.source_text
+        if self.timeout_s and self.timeout_s > 0:
+            payload["timeout_s"] = float(self.timeout_s)
+        if self.confirmed:
+            payload["confirmed"] = True
+        return payload
+
+    @classmethod
+    def from_payload(cls, task_id: int, payload: Dict[str, Any]) -> "MissionTask":
+        """机载侧解析。类型未知抛 UnsupportedTaskType，参数非数字抛 InvalidParams。"""
+        raw_type = payload.get("task_type")
+        try:
+            task_type = TaskType(raw_type)
+        except ValueError:
+            raise UnsupportedTaskType("unsupported task_type: %r" % (raw_type,))
+
+        raw_params = payload.get("params") or {}
+        if not isinstance(raw_params, dict):
+            raise InvalidParams("params must be object")
+        params: Dict[str, float] = {}
+        for key, value in raw_params.items():
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise InvalidParams("params.%s must be number" % key)
+            params[key] = float(value)
+
+        task = cls(
+            task_id=int(task_id),
+            task_type=task_type,
+            params=params,
+            source_text=str(payload.get("source_text") or ""),
+            timeout_s=float(payload.get("timeout_s") or 0.0),
+            confirmed=bool(payload.get("confirmed", False)),
+        )
+        task = task.with_defaults()
+        ok, reason = task.validate()
+        if not ok:
+            raise InvalidParams(reason)
+        return task
+
+
+@dataclass
+class Message:
+    """公共消息信封（契约 §1）。"""
+
+    protocol_version: str
+    msg_type: str
+    task_id: int
+    seq: int
+    ts: int
+    payload: Dict[str, Any]
+
+    @classmethod
+    def build(
+        cls,
+        msg_type: Any,
+        task_id: int,
+        seq: int,
+        payload: Dict[str, Any],
+        protocol_version: str = PROTOCOL_VERSION,
+        ts: Optional[int] = None,
+    ) -> "Message":
+        if isinstance(msg_type, MsgType):
+            msg_type = msg_type.value
+        return cls(
+            protocol_version=protocol_version,
+            msg_type=str(msg_type),
+            task_id=int(task_id),
+            seq=int(seq),
+            ts=now_ms() if ts is None else int(ts),
+            payload=payload,
+        )
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "protocol_version": self.protocol_version,
+            "msg_type": self.msg_type,
+            "task_id": self.task_id,
+            "seq": self.seq,
+            "ts": self.ts,
+            "payload": self.payload,
+        }
+
+    def encode(self) -> bytes:
+        data = json.dumps(self.to_dict(), ensure_ascii=False, separators=(",", ":"))
+        raw = data.encode("utf-8")
+        if len(raw) > MAX_LINE_BYTES - 1:
+            raise ProtocolError("message too long: %d bytes" % len(raw))
+        return raw + b"\n"
+
+    @classmethod
+    def decode(cls, data: Any) -> "Message":
+        if isinstance(data, bytes):
+            try:
+                text = data.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise ProtocolError("invalid utf-8: %s" % exc)
+        else:
+            text = str(data)
+        text = text.strip()
+        if not text:
+            raise ProtocolError("empty line")
+        if len(text.encode("utf-8")) > MAX_LINE_BYTES:
+            raise ProtocolError("line exceeds %d bytes" % MAX_LINE_BYTES)
+        try:
+            obj = json.loads(text)
+        except ValueError as exc:
+            raise ProtocolError("invalid json: %s" % exc)
+        if not isinstance(obj, dict):
+            raise ProtocolError("envelope must be object")
+
+        for key in ("protocol_version", "msg_type", "task_id", "seq", "ts", "payload"):
+            if key not in obj:
+                raise ProtocolError("missing field: %s" % key)
+        if not isinstance(obj["protocol_version"], str) or not obj["protocol_version"]:
+            raise ProtocolError("protocol_version must be string")
+        if not isinstance(obj["msg_type"], str) or not obj["msg_type"]:
+            raise ProtocolError("msg_type must be string")
+        if isinstance(obj["task_id"], bool) or not isinstance(obj["task_id"], int):
+            raise ProtocolError("task_id must be int")
+        # heartbeat 没有任务，task_id 允许填 0（契约未明确，见 README TODO）
+        if obj["task_id"] < 0:
+            raise ProtocolError("task_id must be >= 0")
+        if isinstance(obj["seq"], bool) or not isinstance(obj["seq"], int) or obj["seq"] < 0:
+            raise ProtocolError("seq must be int >= 0")
+        if isinstance(obj["ts"], bool) or not isinstance(obj["ts"], int):
+            raise ProtocolError("ts must be int")
+        if not isinstance(obj["payload"], dict):
+            raise ProtocolError("payload must be object")
+
+        return cls(
+            protocol_version=obj["protocol_version"],
+            msg_type=obj["msg_type"],
+            task_id=obj["task_id"],
+            seq=obj["seq"],
+            ts=obj["ts"],
+            payload=obj["payload"],
+        )
