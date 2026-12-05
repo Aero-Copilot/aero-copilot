@@ -1,3 +1,14 @@
+# =====================================================================
+# 文件标注（新增注释块，作者原有 docstring 与逻辑均未改动）
+# 职责：把一句中文/语音识别文本解析成 MissionTask（关键词表 + 正则 + 模糊匹配），
+#     并对高危动作（起飞/降落/跟随）做二次确认。
+# 依赖/被调用：被 station.GroundStation.handleText 调用、被 tests/test_parser.py 测试；
+#     依赖 models.MissionTask/TaskType/InvalidParams；可 `python3 -m ground_station.parser` 自测。
+# 接口契约：§3 TaskType 与固定参数键名（height_m/angle_deg/distance_m/marker_id…）；
+#     §6.1 FOLLOW 默认参数；§9-Q1（语音文本在哪端解析——本实现选择地面侧解析）。
+# 对外接口：CommandParser（parse/requestConfirmation）、cn_to_number()、
+#     parse_or_none()、KEYWORD_TABLE。
+# =====================================================================
 """语音/文本指令解析：keywordTable + 正则 + 模糊匹配 + 二次确认。"""
 
 from __future__ import annotations

@@ -1,3 +1,14 @@
+# =====================================================================
+# 文件标注（新增注释块，作者原有 docstring 与逻辑均未改动）
+# 职责：定义协议数据模型与消息信封（Pose/MissionTask/Message）及常量枚举，提供参数校验
+#     MissionTask.isValid() 与 NDJSON 单行编解码 Message.encode/decode。
+# 依赖/被调用：仅依赖标准库；被 comm、parser、station、mock_onboard 及全部测试依赖。
+# 接口契约：§1 公共信封；§2.1–§2.4 payload；§3 TaskType 与 params 键名/范围；
+#     §4 七态与合法流转、§4.1 error_code；§6.1 FOLLOW；§6.2 LandingPhase；§7 版本兼容。
+# 对外接口：Message、MissionTask、Pose、TaskType、TaskState、GroundState、LandingPhase、
+#     MsgType、AckCode、ErrorCode、ParamSpec、TASK_PARAMS、DEFAULT_TIMEOUT_S、
+#     PROTOCOL_VERSION、HEARTBEAT_TASK_ID、now_ms()。
+# =====================================================================
 """协议数据模型与消息信封。
 
 严格对齐契约 §1–§4、§6：

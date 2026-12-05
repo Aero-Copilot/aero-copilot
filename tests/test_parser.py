@@ -1,3 +1,11 @@
+# =====================================================================
+# 文件标注（新增注释块，作者原有 docstring 与逻辑均未改动）
+# 职责：验证中文数字转换、指令关键词/方向符号/默认参数/模糊匹配与二次确认。
+# 依赖/被调用：由 `python3 -m unittest discover tests` 发现执行；
+#     依赖 ground_station.parser.CommandParser、cn_to_number、ground_station.models.TaskType。
+# 接口契约：§3 参数键名与范围、§6.1 FOLLOW 默认参数、§9-Q1（地面侧解析语音文本）。
+# 对外接口：无（测试类 TestCnNumber / TestCommandParser）。
+# =====================================================================
 """指令解析测试：中文数字、方向、默认参数、模糊匹配、二次确认。"""
 
 import unittest

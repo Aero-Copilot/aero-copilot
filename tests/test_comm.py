@@ -1,3 +1,13 @@
+# =====================================================================
+# 文件标注（新增注释块，作者原有 docstring 与逻辑均未改动）
+# 职责：验证 TCP 通信链路：ack 成功、ack 超时同 seq 重发、无连接快速失败、
+#     心跳内容与保留 task_id、主版本不一致断链、3 s 静默断链、
+#     client 模式退避重连后先发心跳握手。
+# 依赖/被调用：由 `python3 -m unittest discover tests` 发现执行；
+#     依赖 ground_station.comm.CommLink/LineBuffer、ground_station.models。
+# 接口契约：§1（NDJSON）、§2.4 心跳、§5（ack 超时/重发/去重/断链/重连退避）、§7 版本兼容。
+# 对外接口：无（测试类 TestCommLink / TestClientModeReconnect）。
+# =====================================================================
 """通信链路测试：ack 成功、超时重发复用 seq、3 s 断链判定思路。"""
 
 import socket

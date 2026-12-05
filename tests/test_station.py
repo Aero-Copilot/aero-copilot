@@ -1,3 +1,14 @@
+# =====================================================================
+# 文件标注（新增注释块，作者原有 docstring 与逻辑均未改动）
+# 职责：以 FakeComm/FakeVoice 驱动 GroundStation，验证正常流转、ack 超时、机载拒绝、
+#     降落相位、FOLLOW 失败、非法/仅地面状态被忽略、status 缺 pose 丢弃、
+#     协议不匹配播报、断链回到 IDLE。
+# 依赖/被调用：由 `python3 -m unittest discover tests` 发现执行；
+#     依赖 ground_station.station.GroundStation、comm.TaskDispatchResult、
+#     ground_station.models、parser.CommandParser。
+# 接口契约：§2.2 ack、§2.3 status、§4 状态机、§5 超时/断链、§6.2 相位、§7 版本播报。
+# 对外接口：无（测试类 TestGroundStationFlow）。
+# =====================================================================
 """地面站状态机测试：正常流转、ack 超时、拒绝、FOLLOW 失败。"""
 
 import unittest

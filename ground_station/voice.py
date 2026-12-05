@@ -1,3 +1,13 @@
+# =====================================================================
+# 文件标注（新增注释块，作者原有 docstring 与逻辑均未改动）
+# 职责：语音适配层：识别器抽象、键盘兜底、macOS 原生识别占位、`say` TTS，
+#     以及对外统一的 VoiceManager 门面。
+# 依赖/被调用：被 __main__ 装配、被 station.GroundStation 经 VoiceManager 调用；
+#     被 tests/test_station.py 的 FakeVoice 替换；仅依赖标准库，无第三方/在线服务。
+# 接口契约：不直接承载线上消息；对应 §9-Q1 关于「语音文本在哪端解析」的输入侧约定。
+# 对外接口：SpeechRecognizer、KeyboardRecognizer、MacOSSpeechRecognizer、TextToSpeech、
+#     VoiceManager、build_default_recognizer()。
+# =====================================================================
 """语音适配层：识别抽象 + 键盘兜底 + macOS `say` 播报。
 
 真机语音识别需要 macOS Speech/AVFoundation（PyObjC）或板端离线模型，

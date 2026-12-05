@@ -1,3 +1,13 @@
+# =====================================================================
+# 文件标注（新增注释块，作者原有 docstring 与逻辑均未改动）
+# 职责：验证协议数据模型与消息信封：参数校验、§4 状态机合法流转、JSON 往返、
+#     NDJSON 半包/粘包拆包、task_id 取值范围、心跳保留 task_id。
+# 依赖/被调用：由 `python3 -m unittest discover tests` 发现执行；
+#     依赖 ground_station.models、ground_station.comm.LineBuffer。
+# 接口契约：§1 task_id∈[1,2147483647]、§3 参数范围、§4 七态与合法流转、
+#     §6.1 FOLLOW 默认值。
+# 对外接口：无（测试类 TestMissionTaskValidation / TestTaskStateMachine / TestMessageEnvelope）。
+# =====================================================================
 """数据模型与信封测试：参数校验、JSON 往返、NDJSON 拆包。"""
 
 import json

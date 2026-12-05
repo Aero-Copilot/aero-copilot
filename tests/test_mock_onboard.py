@@ -1,3 +1,12 @@
+# =====================================================================
+# 文件标注（新增注释块，作者原有 docstring 与逻辑均未改动）
+# 职责：验证假机载端：非法参数 4002、未知类型 4001、FOLLOW 默认填充、
+#     重复任务只补 ack、正忙 4003、心跳保留 task_id。
+# 依赖/被调用：由 `python3 -m unittest discover tests` 发现执行；
+#     依赖 ground_station.mock_onboard.MockOnboard、ground_station.models。
+# 接口契约：§2.2 ack 码、§3 参数校验、§5 去重只补 ack、§6.1 FOLLOW。
+# 对外接口：无（测试类 TestMockOnboardValidation）。
+# =====================================================================
 """假机载端测试：非法任务拒绝、重复任务只补 ack。"""
 
 import unittest

@@ -1,3 +1,15 @@
+# =====================================================================
+# 文件标注（新增注释块，作者原有 docstring 与逻辑均未改动）
+# 职责：地面站门面与事件循环：识别文本→确认→下发、处理机载 status、维护展示态与
+#     协议任务态、执行超时/断链处理、终端状态行刷新。
+# 依赖/被调用：被 __main__ 创建并 runEventLoop；被 tests/test_station.py 用
+#     FakeComm/FakeVoice 测试；依赖 comm.CommLink/TaskDispatchResult、models.*、
+#     parser.CommandParser、voice.VoiceManager。
+# 接口契约：§2.2 ack、§2.3 status（pose/battery/error_code/phase）、§4 合法流转与终态、
+#     §5 执行超时与断链、§6.2 LAND 相位、§7 主版本不一致播报。
+# 对外接口：GroundStation（handleText/submitTask/processStatus/runEventLoop/
+#     displayStatus/stop/close/nextTaskId）。
+# =====================================================================
 """地面站状态机与事件循环。
 
 展示态流转：IDLE → ARMED → TARGET → FLYING / FOLLOWING / LANDING → PATROL → …

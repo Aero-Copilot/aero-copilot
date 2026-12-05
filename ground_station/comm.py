@@ -1,3 +1,16 @@
+# =====================================================================
+# 文件标注（新增注释块，作者原有 docstring 与逻辑均未改动）
+# 职责：地面侧 TCP 通信链路：NDJSON 拆包收发、task 发送与 ack 超时同 seq 重发、
+#     1 Hz 心跳、3 s 断链判定、client 模式 1/2/5 s 退避重连、主版本校验。
+# 依赖/被调用：被 station.GroundStation 与 __main__ 装配；被 tests/test_comm.py、
+#     tests/test_models.py（LineBuffer）测试；依赖 models（Message/MissionTask/MsgType/
+#     HEARTBEAT_TASK_ID/MAX_LINE_BYTES/PROTOCOL_VERSION/ProtocolError）。
+# 接口契约：§1（NDJSON、单行 ≤4 KB、地面 server）、§2.4 心跳、
+#     §5（ack 300 ms / 重发 3 次 / 去重 / 重连退避 / 断链判定）、§7 版本兼容。
+# 对外接口：CommLink（start/stop/sendTask/sendHeartbeat/isLinkUp；
+#     回调 on_status/on_link_change/on_protocol_mismatch）、LineBuffer、
+#     TaskDispatchResult、dumps_for_log()。
+# =====================================================================
 """TCP 通信链路：NDJSON 收发、ack 超时重发、1 Hz 心跳、3 s 断链判定。
 
 契约要点（§1、§5、§7）：
