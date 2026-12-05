@@ -56,6 +56,19 @@ class TestCommandParser(unittest.TestCase):
         self.assertAlmostEqual(task.params["marker_id"], 7.0)
         self.assertAlmostEqual(task.params["max_descent_mps"], 0.3)
 
+    def test_follow_exit_phrases(self):
+        from ground_station.parser import is_follow_exit
+        for text in ("退出跟随", "停止跟随", "取消跟随", "结束跟随", "退出跟随！",
+                     "停止 跟随", "结束，跟随吧！", "别跟了，跟随"):
+            with self.subTest(text=text):
+                self.assertTrue(is_follow_exit(text))
+
+    def test_follow_exit_requires_whole_command_and_object(self):
+        from ground_station.parser import is_follow_exit
+        for text in ("跟随", "停止", "不要退出跟随", "停止跟随之后起飞", "停只跟随"):
+            with self.subTest(text=text):
+                self.assertFalse(is_follow_exit(text))
+
     def test_follow_defaults(self):
         task = self.parser.parse("跟着我", 1006).task
         self.assertIsNotNone(task)

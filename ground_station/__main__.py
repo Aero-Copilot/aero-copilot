@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import math
 import os
 import sys
 import time
@@ -29,7 +30,7 @@ from typing import Mapping, Optional, Sequence, Tuple
 from .comm import CommLink
 from .mock_onboard import MockOnboard
 from .parser import CommandParser
-from .station import GroundStation
+from .station import DEFAULT_FOLLOW_TIMEOUT_S, GroundStation
 from .voice import TextToSpeech, VoiceManager, build_default_recognizer
 
 DEFAULT_CLIENT_HOST = "10.42.0.1"  # 机载 RDK 热点地址，地面作为 client 主动连接
@@ -39,6 +40,19 @@ DEFAULT_MODE = "client"
 ENV_HOST = "GROUND_STATION_HOST"
 ENV_PORT = "GROUND_STATION_PORT"
 ENV_MODE = "GROUND_STATION_MODE"
+ENV_FOLLOW_TIMEOUT = "GROUND_STATION_FOLLOW_TIMEOUT"
+
+
+def positive_timeout(raw: str) -> float:
+    try:
+        value = float(raw)
+    except ValueError:
+        value = math.nan
+    if not math.isfinite(value) or value <= 0:
+        raise argparse.ArgumentTypeError(
+            f"跟随超时（{ENV_FOLLOW_TIMEOUT}）必须是大于零的有限秒数，收到 {raw!r}"
+        )
+    return value
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -71,6 +85,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--keyboard",
         action="store_true",
         help="用键盘输入模拟语音识别（无 macOS 原生识别时自动降级）",
+    )
+    parser.add_argument(
+        "--follow-timeout", type=positive_timeout, metavar="SECONDS",
+        default=os.environ.get(ENV_FOLLOW_TIMEOUT, DEFAULT_FOLLOW_TIMEOUT_S),
+        help=f"地面跟随超时秒数；未指定时取 {ENV_FOLLOW_TIMEOUT}，默认 {DEFAULT_FOLLOW_TIMEOUT_S:g} 秒",
     )
     parser.add_argument("--scale", type=float, default=0.15, help="mock 任务时长缩放，默认 0.15")
     parser.add_argument("--no-tts", action="store_true", help="关闭 say 播报（只打日志）")
@@ -163,6 +182,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         command_parser,
         auto_confirm=args.auto_confirm,
         exit_on_eof=args.exit_on_eof,
+        follow_timeout_s=args.follow_timeout,
     )
 
     print("=" * 66)

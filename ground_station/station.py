@@ -43,10 +43,12 @@ from .models import (
     TaskType,
     validate_status,
 )
-from .parser import CommandParser
+from .parser import CommandParser, is_follow_exit
 from .voice import VoiceManager
 
 logger = logging.getLogger("ground.station")
+
+DEFAULT_FOLLOW_TIMEOUT_S = 15.0
 
 _TASK_LABELS = {
     TaskType.TAKEOFF: "起飞",
@@ -77,7 +79,7 @@ class GroundStation:
         auto_confirm: bool = False,
         exit_on_eof: bool = False,
         status_interval: float = 0.2,
-        follow_timeout_s: float = 60.0,
+        follow_timeout_s: float = DEFAULT_FOLLOW_TIMEOUT_S,
     ) -> None:
         self.comm = comm
         self.voice = voice
@@ -130,9 +132,12 @@ class GroundStation:
             return
         logger.info("识别文本：%s", text)
 
+        if is_follow_exit(text):
+            if not self.exitFollow():
+                self.voice.speak("当前没有可退出的跟随任务")
+            return
+
         if self.current_task is not None:
-            if text == "退出跟随" and self.exitFollow():
-                return
             self.voice.speak("当前任务尚未结束")
             logger.warning("拒绝新指令：任务 %s 仍在执行", self.current_task.task_id)
             return

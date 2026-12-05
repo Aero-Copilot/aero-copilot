@@ -9,7 +9,11 @@
 # =====================================================================
 """命令行 / 环境变量网络参数测试（默认 client 连机载热点 10.42.0.1:9527）。"""
 
+import io
+import os
 import unittest
+from contextlib import redirect_stderr
+from unittest.mock import patch
 
 from ground_station.__main__ import build_arg_parser, resolve_network_config
 
@@ -17,6 +21,28 @@ from ground_station.__main__ import build_arg_parser, resolve_network_config
 def resolve(argv, env=None):
     args = build_arg_parser().parse_args(argv)
     return resolve_network_config(args, env or {})
+
+
+class TestFollowTimeout(unittest.TestCase):
+    def test_precedence(self):
+        for argv, env, expected in (
+            ([], {}, 15),
+            ([], {"GROUND_STATION_FOLLOW_TIMEOUT": "12.5"}, 12.5),
+            (["--follow-timeout", "25"], {"GROUND_STATION_FOLLOW_TIMEOUT": "invalid"}, 25),
+        ):
+            with self.subTest(argv=argv, env=env), patch.dict(os.environ, env, clear=True):
+                self.assertEqual(build_arg_parser().parse_args(argv).follow_timeout, expected)
+
+    def test_invalid_timeout_exits_with_error(self):
+        for raw in ("0", "-1", "abc", "inf", "-inf", "nan", ""):
+            for argv, env in (([f"--follow-timeout={raw}"], {}),
+                              ([], {"GROUND_STATION_FOLLOW_TIMEOUT": raw})):
+                with self.subTest(argv=argv, env=env), patch.dict(os.environ, env, clear=True):
+                    errors = io.StringIO()
+                    with redirect_stderr(errors), self.assertRaises(SystemExit) as raised:
+                        build_arg_parser().parse_args(argv)
+                    self.assertEqual(raised.exception.code, 2)
+                    self.assertIn("必须是大于零的有限秒数", errors.getvalue())
 
 
 class TestNetworkConfig(unittest.TestCase):

@@ -29,6 +29,16 @@ from .models import InvalidParams, MissionTask, TaskType
 
 logger = logging.getLogger("ground.parser")
 
+_FOLLOW_EXIT = re.compile(
+    r"(?:退出|停止|取消|结束|别跟了)[\s，,。.!！?？、;；:：…—-]*跟随"
+    r"[\s，,。.!！?？、;；:：…—吧啊呀啦了呢哦噢嘛呗-]*"
+)
+
+
+def is_follow_exit(text: str) -> bool:
+    return _FOLLOW_EXIT.fullmatch(text.strip()) is not None
+
+
 # 已实现 TaskType 的关键词表：全部为多字词，避免单字误触发。
 KEYWORD_TABLE: Dict[TaskType, Tuple[str, ...]] = {
     TaskType.TAKEOFF: ("起飞", "升空", "飞起来", "起航"),
