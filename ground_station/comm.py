@@ -40,6 +40,8 @@ from .models import (
     MissionTask,
     MsgType,
     ProtocolError,
+    TaskState,
+    validate_status,
 )
 
 logger = logging.getLogger("ground.comm")
@@ -79,19 +81,22 @@ class TaskDispatchResult:
     code: Optional[int]
     reason: str
 
+    observed_state: Optional[TaskState] = None
+
     @property
     def ok(self) -> bool:
-        return self.acked and self.accepted and self.code in (0, None)
+        return self.accepted and (self.observed_state is not None or (self.acked and self.code in (0, None)))
 
 
 class _PendingAck:
-    __slots__ = ("event", "accepted", "code", "reason")
+    __slots__ = ("event", "accepted", "code", "reason", "observed_state")
 
     def __init__(self) -> None:
         self.event = threading.Event()
         self.accepted = False
         self.code: Optional[int] = None
         self.reason = ""
+        self.observed_state: Optional[TaskState] = None
 
 
 class CommLink:
@@ -376,7 +381,7 @@ class CommLink:
         key = (message.task_id, message.seq)
         with self._pending_lock:
             pending = self._pending.get(key)
-        if pending is None:
+        if pending is None or pending.event.is_set():
             logger.debug("收到无主 ack：task_id=%s seq=%s", message.task_id, message.seq)
             return
         payload = message.payload
@@ -389,11 +394,22 @@ class CommLink:
         pending.event.set()
 
     def _handle_status(self, message: Message) -> None:
+        if not validate_status(message.payload):
+            return
         last = self._status_seq.get(message.task_id)
         if last is not None and message.seq <= last:
             logger.debug("忽略重复 status：task_id=%s seq=%s", message.task_id, message.seq)
             return
         self._status_seq[message.task_id] = message.seq
+        state = TaskState(message.payload["state"])
+        if state in (TaskState.ACCEPTED, TaskState.RUNNING, TaskState.SUCCEEDED, TaskState.FAILED):
+            # status.seq 属于机载上报序列；用 task_id 关联当前等待项，不复用历史 status。
+            with self._pending_lock:
+                for (task_id, _), pending in self._pending.items():
+                    if task_id == message.task_id and not pending.event.is_set():
+                        pending.observed_state = state
+                        pending.accepted = True
+                        pending.event.set()
         if self.on_status is not None:
             try:
                 self.on_status(message)
@@ -425,7 +441,7 @@ class CommLink:
         """发送 task 并等待 ack；超时按契约原样重发（同 task_id / 同 seq）。
 
         契约 §5：300 ms 超时，最多重发 3 次 = 1 次原发 + 3 次重发（约 1.2 s）。
-        返回 acked=False 表示 4 次发送均未收到 ack。
+        有效机载 status 也可证明已接单并停止重发，但不冒充 ack。
         """
         if not self.isLinkUp():
             return TaskDispatchResult(seq=0, acked=False, accepted=False, code=None, reason="link down")
@@ -441,12 +457,12 @@ class CommLink:
             self._pending[key] = pending
         try:
             for attempt in range(self.max_retries + 1):
+                if pending.event.is_set():
+                    break
                 if not self._send_raw(data):
                     return TaskDispatchResult(seq, False, False, None, "send failed")
                 if pending.event.wait(self.ack_timeout):
-                    return TaskDispatchResult(
-                        seq, True, pending.accepted, pending.code, pending.reason
-                    )
+                    break
                 logger.warning(
                     "ack 超时：task_id=%s seq=%s（第 %d/%d 次发送，重发上限 %d 次）",
                     task.task_id,
@@ -455,6 +471,9 @@ class CommLink:
                     self.max_retries + 1,
                     self.max_retries,
                 )
+            if pending.event.is_set():
+                return TaskDispatchResult(seq, pending.observed_state is None, pending.accepted,
+                                          pending.code, pending.reason, pending.observed_state)
             return TaskDispatchResult(seq, False, False, None, "ack timeout")
         finally:
             with self._pending_lock:

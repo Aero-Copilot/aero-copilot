@@ -119,6 +119,30 @@ class TestCommLink(unittest.TestCase):
         self.assertEqual({message.seq for message in self.received}, {1})
         self.assertEqual({message.task_id for message in self.received}, {1001})
 
+    def test_only_valid_current_status_stops_retry_without_ack(self):
+        payload = {"state": 2, "battery": 86, "error_code": 0,
+                   "pose": dict.fromkeys(("x", "y", "z", "timestamp", "distance", "yaw_error"), 0)}
+        sends = []
+
+        def reply(sock, message):
+            if message.msg_type != "task":
+                return
+            sends.append(message.seq)
+            if len(sends) == 1:
+                messages = [Message.build("status", message.task_id + 1, 10, payload),
+                            Message.build("status", message.task_id, 99, {"state": 2}),
+                            Message.build("status", message.task_id, 11, dict(payload, state=0))]
+            else:
+                messages = [Message.build("status", message.task_id, 12, payload)]
+            sock.sendall(b"".join(item.encode() for item in messages))
+
+        self._start_client(reply)
+        result = self.comm.sendTask(make_takeoff())
+        self.assertEqual(sends, [result.seq, result.seq])
+        self.assertFalse(result.acked)
+        self.assertTrue(result.ok)
+        self.assertEqual(result.observed_state, 2)
+
     def test_send_without_client_fails_fast(self):
         result = self.comm.sendTask(make_takeoff())
         self.assertFalse(result.acked)

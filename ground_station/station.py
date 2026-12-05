@@ -24,11 +24,12 @@
 from __future__ import annotations
 
 import logging
+import math
 import queue
 import sys
 import threading
 import time
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Optional, Tuple
 
 from .comm import CommLink, TaskDispatchResult
 from .models import (
@@ -40,14 +41,12 @@ from .models import (
     Pose,
     TaskState,
     TaskType,
+    validate_status,
 )
 from .parser import CommandParser
 from .voice import VoiceManager
 
 logger = logging.getLogger("ground.station")
-
-# 契约 §2.3：status.pose 的必填字段。
-_POSE_FIELDS = ("x", "y", "z", "timestamp", "distance", "yaw_error")
 
 _TASK_LABELS = {
     TaskType.TAKEOFF: "起飞",
@@ -78,6 +77,7 @@ class GroundStation:
         auto_confirm: bool = False,
         exit_on_eof: bool = False,
         status_interval: float = 0.2,
+        follow_timeout_s: float = 60.0,
     ) -> None:
         self.comm = comm
         self.voice = voice
@@ -85,6 +85,9 @@ class GroundStation:
         self.auto_confirm = auto_confirm
         self.exit_on_eof = exit_on_eof
         self.status_interval = status_interval
+        if not math.isfinite(follow_timeout_s) or follow_timeout_s <= 0:
+            raise ValueError("follow_timeout_s must be finite and positive")
+        self.follow_timeout_s = follow_timeout_s
 
         if self.auto_confirm:
             self.parser.requireConfirmation = False
@@ -128,6 +131,8 @@ class GroundStation:
         logger.info("识别文本：%s", text)
 
         if self.current_task is not None:
+            if text == "退出跟随" and self.exitFollow():
+                return
             self.voice.speak("当前任务尚未结束")
             logger.warning("拒绝新指令：任务 %s 仍在执行", self.current_task.task_id)
             return
@@ -156,7 +161,7 @@ class GroundStation:
         self._set_state(GroundState.TARGET)
 
         dispatch: TaskDispatchResult = self.comm.sendTask(task)
-        if not dispatch.acked:
+        if not dispatch.acked and dispatch.observed_state is None:
             task.state = TaskState.TIMEOUT
             self._finish_task(task)
             self._set_state(GroundState.IDLE)
@@ -179,7 +184,9 @@ class GroundStation:
             )
             return
 
-        task.state = TaskState.ACCEPTED
+        # ACK 丢失且首条证据已是终态时，随后入队的终态须能按 RUNNING→3/4 收尾。
+        task.state = (TaskState.RUNNING if dispatch.observed_state in
+                      (TaskState.SUCCEEDED, TaskState.FAILED) else TaskState.ACCEPTED)
         if task.task_type is TaskType.LAND:
             self._set_state(GroundState.LANDING)
         elif task.task_type is TaskType.FOLLOW:
@@ -187,9 +194,29 @@ class GroundStation:
         else:
             self._set_state(GroundState.FLYING)
         timeout = task.effective_timeout()
+        if task.task_type is TaskType.FOLLOW:
+            # 本地看门狗，不修改 FOLLOW 的契约默认值或线上 payload。
+            timeout = min(timeout, self.follow_timeout_s) if timeout > 0 else self.follow_timeout_s
         self._deadline = time.monotonic() + timeout if timeout > 0 else None
         self.voice.speak("已接单")
         logger.info("task %s 已接单（seq=%s）", task.task_id, dispatch.seq)
+
+    def exitFollow(self) -> bool:
+        """仅退出地面跟随任务；不把本地取消当作机载停止确认。"""
+        task = self.current_task
+        if (task is None or task.task_type is not TaskType.FOLLOW
+                or not TaskState.can_transition(task.state, TaskState.CANCELED)):
+            return False
+        task.state = TaskState.CANCELED
+        self._finish_task(task)
+        self._set_state(GroundState.IDLE)
+        self._request_canceled(task.task_id)
+        self.voice.speak("地面已退出跟随，机载停止未确认")
+        return True
+
+    def _request_canceled(self, task_id: int) -> None:
+        # TODO(契约缺口)：CANCELED 消息格式确认后接入发送；当前绝不发包。
+        logger.warning("task %s 未发送 CANCELED：机载停止未确认", task_id)
 
     def processStatus(self, message: Message) -> None:
         """处理一条 status（已从事件队列取出）。"""
@@ -199,7 +226,7 @@ class GroundStation:
             logger.debug("忽略非当前任务的 status：task_id=%s", message.task_id)
             return
 
-        if not self._validate_status(payload):
+        if not validate_status(payload):
             return
 
         task_state = TaskState(int(payload["state"]))
@@ -274,46 +301,13 @@ class GroundStation:
             self.voice.speak("%s，错误码 %s" % (label, code))
             return
 
-    @staticmethod
-    def _validate_status(payload: Dict[str, Any]) -> bool:
-        """按契约 §2.3 校验 status 必填字段；非法整条丢弃，避免用默认值污染位姿。"""
-        raw_state = payload.get("state")
-        if isinstance(raw_state, bool) or not isinstance(raw_state, int) or raw_state not in range(7):
-            logger.warning("非法 status.state=%r，丢弃整条 status", raw_state)
-            return False
-
-        pose = payload.get("pose")
-        if not isinstance(pose, dict):
-            logger.warning("status 缺少 pose 对象，丢弃")
-            return False
-        for key in _POSE_FIELDS:
-            value = pose.get(key)
-            if isinstance(value, bool) or not isinstance(value, (int, float)):
-                logger.warning("status.pose.%s 非法（%r），丢弃", key, value)
-                return False
-
-        battery = payload.get("battery")
-        if (
-            isinstance(battery, bool)
-            or not isinstance(battery, (int, float))
-            or not 0.0 <= float(battery) <= 100.0
-        ):
-            logger.warning("status.battery 非法（%r），丢弃", battery)
-            return False
-
-        error_code = payload.get("error_code")
-        if isinstance(error_code, bool) or not isinstance(error_code, int):
-            logger.warning("status.error_code 非法（%r），丢弃", error_code)
-            return False
-        return True
-
     def runEventLoop(self) -> None:
         """轮询识别结果 + 通信事件 + 超时检查 + 状态行刷新。"""
         self.voice.startCapture()
         logger.info("事件循环启动（Ctrl-C 退出）")
         try:
             while not self._stop.is_set():
-                if self.current_task is None:
+                if self.current_task is None or self.current_task.task_type is TaskType.FOLLOW:
                     text = self.voice.recognize(timeout=0.2)
                     if text:
                         self.handleText(text)
@@ -383,7 +377,7 @@ class GroundStation:
     def _check_timeouts(self) -> None:
         if self.current_task is None or self._deadline is None:
             return
-        if time.monotonic() > self._deadline:
+        if time.monotonic() >= self._deadline:
             task = self.current_task
             # TODO(契约冲突): §5 要求执行超时地面置 state=5，但 §4 的合法流转只列了
             # 0→5 / 1→5，没有 2→5（RUNNING 超时）。当前按 §5 执行，待契约负责人裁决。
@@ -393,7 +387,8 @@ class GroundStation:
             logger.warning("task %s 执行超时（地面判定 state=5）", task.task_id)
             self._finish_task(task)
             self._set_state(GroundState.IDLE)
-            self.voice.speak("执行超时")
+            self._request_canceled(task.task_id)
+            self.voice.speak("执行超时，机载停止未确认")
 
     def _finish_task(self, task: MissionTask) -> None:
         self.last_task = task

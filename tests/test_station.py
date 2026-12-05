@@ -158,6 +158,46 @@ class TestGroundStationFlow(unittest.TestCase):
         self.assertEqual(station.state, GroundState.IDLE)
         self.assertTrue(any("跟随目标丢失" in text for text in voice.spoken))
 
+    def test_follow_manual_exit_only_matches_exact_phrase(self):
+        station, comm, voice = make_station()
+        station.handleText("跟着我")
+        task = station.current_task
+        station.handleText("不要退出跟随")
+        self.assertIs(station.current_task, task)
+        station.processStatus(status_message(task.task_id, TaskState.RUNNING))
+        station.handleText("退出跟随")
+        self.assertIsNone(station.current_task)
+        self.assertEqual(task.state, TaskState.CANCELED)
+        self.assertEqual(len(comm.sent), 1)
+        self.assertIn("机载停止未确认", voice.spoken[-1])
+        station.processStatus(status_message(task.task_id, TaskState.RUNNING, seq=2))
+        self.assertEqual(task.state, TaskState.CANCELED)
+
+    def test_follow_deadline_is_local_and_does_not_slide(self):
+        from unittest.mock import patch
+        station, comm, _ = make_station()
+        with patch("ground_station.station.time.monotonic", return_value=10):
+            station.handleText("跟着我")
+        task = station.current_task
+        self.assertNotIn("timeout_s", task.to_payload())
+        deadline = 10 + station.follow_timeout_s
+        with patch("ground_station.station.time.monotonic", return_value=deadline - 1):
+            station.processStatus(status_message(task.task_id, TaskState.RUNNING))
+            station._check_timeouts()
+            self.assertIs(station.current_task, task)
+        with patch("ground_station.station.time.monotonic", return_value=deadline):
+            station._check_timeouts()
+        self.assertEqual(station.last_task.state, TaskState.TIMEOUT)
+        self.assertEqual(station.state, GroundState.IDLE)
+        self.assertEqual(len(comm.sent), 1)
+
+    def test_terminal_status_without_ack_finishes_task(self):
+        result = TaskDispatchResult(1, False, True, None, "", TaskState.SUCCEEDED)
+        station, _, _ = make_station(result)
+        station.handleText("起飞一米二")
+        station.processStatus(status_message(station.current_task.task_id, TaskState.SUCCEEDED))
+        self.assertEqual(station.last_task.state, TaskState.SUCCEEDED)
+
     def test_unknown_command_does_not_send(self):
         station, comm, voice = make_station()
         station.handleText("来一段音乐")

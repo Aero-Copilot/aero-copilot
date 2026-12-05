@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import time
 from dataclasses import dataclass, field
 from enum import Enum, IntEnum
@@ -202,6 +203,43 @@ DEFAULT_TIMEOUT_S: Dict[TaskType, float] = {
     TaskType.FOLLOW: 0.0,
 }
 
+
+logger = logging.getLogger(__name__)
+
+# 契约 §2.3：status.pose 的必填字段。
+_POSE_FIELDS = ("x", "y", "z", "timestamp", "distance", "yaw_error")
+
+def validate_status(payload: Dict[str, Any]) -> bool:
+    """按契约 §2.3 校验 status 必填字段；非法整条丢弃，避免用默认值污染位姿。"""
+    raw_state = payload.get("state")
+    if isinstance(raw_state, bool) or not isinstance(raw_state, int) or raw_state not in range(7):
+        logger.warning("非法 status.state=%r，丢弃整条 status", raw_state)
+        return False
+
+    pose = payload.get("pose")
+    if not isinstance(pose, dict):
+        logger.warning("status 缺少 pose 对象，丢弃")
+        return False
+    for key in _POSE_FIELDS:
+        value = pose.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            logger.warning("status.pose.%s 非法（%r），丢弃", key, value)
+            return False
+
+    battery = payload.get("battery")
+    if (
+        isinstance(battery, bool)
+        or not isinstance(battery, (int, float))
+        or not 0.0 <= float(battery) <= 100.0
+    ):
+        logger.warning("status.battery 非法（%r），丢弃", battery)
+        return False
+
+    error_code = payload.get("error_code")
+    if isinstance(error_code, bool) or not isinstance(error_code, int):
+        logger.warning("status.error_code 非法（%r），丢弃", error_code)
+        return False
+    return True
 
 @dataclass
 class Pose:
