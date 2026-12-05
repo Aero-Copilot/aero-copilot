@@ -63,14 +63,68 @@ class TestCommandParser(unittest.TestCase):
         self.assertAlmostEqual(task.params["follow_distance_m"], 1.5)
         self.assertAlmostEqual(task.params["follow_speed_mps"], 0.5)
 
-    def test_fuzzy_and_unknown(self):
-        fuzzy = self.parser.parse("起非一米五", 1007)
-        self.assertTrue(fuzzy.ok, fuzzy.error)
-        self.assertEqual(fuzzy.task.task_type, TaskType.TAKEOFF)
+    def test_strict_keywords_do_not_trigger_on_single_char(self):
+        # 「跟」「转」「降」「退」这类单字不再作为关键词，避免语音误触发。
+        for text in ("跟", "转", "降", "退", "起"):
+            with self.subTest(text=text):
+                result = self.parser.parse(text, 1007)
+                self.assertFalse(result.ok, text)
+                self.assertIn("关键词", result.error)
 
-        unknown = self.parser.parse("来一段音乐", 1008)
+    def test_fuzzy_match_removed(self):
+        # 旧版靠 difflib 阈值 0.5 把「起非」当「起飞」，现在宁可漏识别也不误下发。
+        fuzzy = self.parser.parse("起非一米五", 1008)
+        self.assertFalse(fuzzy.ok)
+
+        unknown = self.parser.parse("来一段音乐", 1009)
         self.assertFalse(unknown.ok)
         self.assertIn("关键词", unknown.error)
+
+    def test_distance_requires_unit(self):
+        # 长度类数值必须带单位（米/公分），裸数字不再猜测。
+        self.assertFalse(self.parser.parse("后退三", 1010).ok)
+        self.assertFalse(self.parser.parse("起飞1.2", 1011).ok)
+
+    def test_centimeter_unit(self):
+        back = self.parser.parse("后退三十公分", 1012).task
+        self.assertIsNotNone(back)
+        self.assertAlmostEqual(back.params["distance_m"], 0.3)
+
+        takeoff = self.parser.parse("起飞一百二十厘米", 1013).task
+        self.assertIsNotNone(takeoff)
+        self.assertAlmostEqual(takeoff.params["height_m"], 1.2)
+
+    def test_movement_commands_recognized_but_not_dispatched(self):
+        # 功能设计有这些指令，但协议 §3 未定义 TaskType：应明确提示而不是误判/乱下发。
+        cases = {
+            "前进 3.5 米": "前进",
+            "前进3.5米": "前进",
+            "左移两米": "左移",
+            "右移 1 米": "右移",
+            "上升一米": "上升",
+            "下降三十公分": "下降",
+            "自动降落": "自动降落",
+            "返航": "返航",
+            "取消": "取消",
+        }
+        for text, label in cases.items():
+            with self.subTest(text=text):
+                result = self.parser.parse(text, 1014)
+                self.assertFalse(result.ok)
+                self.assertIn(label, result.error)
+                self.assertIn("未定义", result.error)
+
+    def test_forward_with_distance_reports_parsed_distance(self):
+        # 「前进 3.5 米」不能再被当成起飞；要识别为位移指令并报出距离。
+        result = self.parser.parse("前进 3.5 米", 1015)
+        self.assertFalse(result.ok)
+        self.assertIn("前进", result.error)
+        self.assertIn("3.50 米", result.error)
+
+    def test_autoland_is_not_marker_landing(self):
+        result = self.parser.parse("自动降落七号码", 1016)
+        self.assertFalse(result.ok)
+        self.assertIn("自动降落", result.error)
 
     def test_confirmation_callback(self):
         task = self.parser.parse("起飞一米二", 1009).task

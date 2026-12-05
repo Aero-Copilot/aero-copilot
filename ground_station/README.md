@@ -6,7 +6,7 @@ Python 3.9+，**只用标准库**；没有板子/机载端也能用 mock 演示�
 ## 跑起来
 
 ```bash
-cd ~/skatefly
+cd ~/Desktop/DDC/skatefly
 python3 -m ground_station --mock --keyboard      # 本机演示（键盘当语音）
 python3 -m ground_station --mock --keyboard --scale 0.3   # 慢一点，看清状态行
 python3 -m ground_station                        # 只起 TCP server，等真机载连
@@ -30,7 +30,7 @@ python3 -m ground_station --mode client --host 192.168.4.50   # 地面主动连�
 ## 测试
 
 ```bash
-cd ~/skatefly
+cd ~/Desktop/DDC/skatefly
 python3 -m unittest discover tests -v
 ```
 

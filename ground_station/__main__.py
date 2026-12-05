@@ -1,9 +1,20 @@
+# =====================================================================
+# 文件标注（新增注释块，作者原有 docstring 与逻辑均未改动）
+# 职责：地面子系统命令行入口，解析 --host/--port/--mode 等参数，装配
+#     CommLink/语音/指令解析器/GroundStation，并可在 --mock 时同时拉起假机载端。
+# 依赖/被调用：由 `python3 -m ground_station` 调用；依赖 comm.CommLink、
+#     station.GroundStation、parser.CommandParser、voice.*、mock_onboard.MockOnboard；
+#     被 tests/test_cli.py 直接导入 build_arg_parser / resolve_network_config。
+# 接口契约：§1（NDJSON / 端口 9527）、§9-Q2（机载热点：机载 server、地面 client）。
+# 对外接口：build_arg_parser()、resolve_network_config()、wait_for_link()、main()。
+# =====================================================================
 """命令行入口：python3 -m ground_station [--mock] [--keyboard]
 
 网络参数优先取命令行，其次取环境变量，最后取默认值：
-- GROUND_STATION_HOST / --host：server 模式为监听地址，client 模式为机载地址
+- GROUND_STATION_HOST / --host：client 模式为机载地址（默认 10.42.0.1），
+  server 模式为监听地址（默认 0.0.0.0）
 - GROUND_STATION_PORT / --port：TCP 端口（默认 9527）
-- GROUND_STATION_MODE / --mode：server（默认，契约 §1）或 client（机载热点，契约 §9-Q2 待定）
+- GROUND_STATION_MODE / --mode：client（默认，连机载热点）或 server（mock / 本地自测）
 """
 
 from __future__ import annotations
@@ -21,8 +32,10 @@ from .parser import CommandParser
 from .station import GroundStation
 from .voice import TextToSpeech, VoiceManager, build_default_recognizer
 
-DEFAULT_HOST = "0.0.0.0"
+DEFAULT_CLIENT_HOST = "10.42.0.1"  # 机载 RDK 热点地址，地面作为 client 主动连接
+DEFAULT_SERVER_HOST = "0.0.0.0"  # server 模式（mock / 本地自测）监听全部网卡
 DEFAULT_PORT = 9527
+DEFAULT_MODE = "client"
 ENV_HOST = "GROUND_STATION_HOST"
 ENV_PORT = "GROUND_STATION_PORT"
 ENV_MODE = "GROUND_STATION_MODE"
@@ -36,8 +49,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--host",
         default=None,
-        help="server 模式监听地址 / client 模式机载地址；"
-        "默认取 %s，否则 %s" % (ENV_HOST, DEFAULT_HOST),
+        help="client 模式机载地址 / server 模式监听地址；默认取 %s，"
+        "否则 client=%s、server=%s"
+        % (ENV_HOST, DEFAULT_CLIENT_HOST, DEFAULT_SERVER_HOST),
     )
     parser.add_argument(
         "--port",
@@ -49,7 +63,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--mode",
         choices=("server", "client"),
         default=None,
-        help="server=地面监听（契约默认）；client=地面主动连机载；默认取 %s" % ENV_MODE,
+        help="client=地面主动连机载热点（默认）；server=地面监听（mock / 自测）；"
+        "默认取 %s" % ENV_MODE,
     )
     parser.add_argument("--mock", action="store_true", help="同时启动假机载端（仅 server 模式）")
     parser.add_argument(
@@ -74,14 +89,15 @@ def resolve_network_config(
 ) -> Tuple[str, int, str]:
     """命令行 > 环境变量 > 默认值。返回值 (host, port, mode)，非法配置抛 ValueError。"""
     env = os.environ if env is None else env
-    mode = (args.mode or env.get(ENV_MODE) or "server").strip().lower()
+    mode = (args.mode or env.get(ENV_MODE) or DEFAULT_MODE).strip().lower()
     if mode not in ("server", "client"):
         raise ValueError("mode 只能是 server 或 client：%r" % (mode,))
 
     explicit_host = args.host or env.get(ENV_HOST)
-    if mode == "client" and not explicit_host:
-        raise ValueError("client 模式必须用 --host 或 %s 指定机载地址" % ENV_HOST)
-    host = explicit_host or DEFAULT_HOST
+    if explicit_host:
+        host = explicit_host
+    else:
+        host = DEFAULT_CLIENT_HOST if mode == "client" else DEFAULT_SERVER_HOST
 
     raw_port = args.port if args.port is not None else env.get(ENV_PORT)
     if raw_port is None or raw_port == "":

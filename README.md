@@ -172,7 +172,7 @@ Aero Copilot 是这套“无人机 + 四足机器人”协同系统的**指挥�
 验证命令与结果（2026-12-05 实测）：
 
 ```bash
-cd ~/skatefly
+cd ~/Desktop/DDC/skatefly
 python3 -m unittest discover tests -v
 # Ran 51 tests ... OK
 ```
@@ -236,7 +236,7 @@ python3 -m unittest discover tests -v
 ### 5.2 本机闭环（推荐先跑这个）
 
 ```bash
-cd ~/skatefly
+cd ~/Desktop/DDC/skatefly
 python3 -m ground_station --mock --keyboard
 ```
 
@@ -271,7 +271,7 @@ python3 -m ground_station --mock --keyboard
 按已定口径，机载 RDK 开 Wi-Fi 热点并做 TCP server，地面电脑作 client 主动连入：
 
 ```bash
-cd ~/skatefly
+cd ~/Desktop/DDC/skatefly
 python3 -m ground_station --mode client --host 192.168.4.50
 # 192.168.4.50 换成机载热点下 RDK 的实际 IP
 ```
@@ -281,7 +281,7 @@ python3 -m ground_station --mode client --host 192.168.4.50
 本机演示仍可用默认 server 模式等 mock 机载连入（仅本机闭环用，不是现场拓扑）：
 
 ```bash
-cd ~/skatefly
+cd ~/Desktop/DDC/skatefly
 python3 -m ground_station
 # 默认监听 0.0.0.0:9527，协议 1.0
 ```
@@ -289,7 +289,7 @@ python3 -m ground_station
 ### 5.4 跑测试
 
 ```bash
-cd ~/skatefly
+cd ~/Desktop/DDC/skatefly
 python3 -m unittest discover tests -v
 ```
 

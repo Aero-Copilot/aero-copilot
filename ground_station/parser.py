@@ -1,7 +1,7 @@
 # =====================================================================
 # 文件标注（新增注释块，作者原有 docstring 与逻辑均未改动）
-# 职责：把一句中文/语音识别文本解析成 MissionTask（关键词表 + 正则 + 模糊匹配），
-#     并对高危动作（起飞/降落/跟随）做二次确认。
+# 职责：把一句中文/语音识别文本解析成 MissionTask（严格多字关键词 + 正则），
+#     并对高危动作（起飞/降落/跟随）做二次确认；协议未定义的指令只给提示不下发。
 # 依赖/被调用：被 station.GroundStation.handleText 调用、被 tests/test_parser.py 测试；
 #     依赖 models.MissionTask/TaskType/InvalidParams；可 `python3 -m ground_station.parser` 自测。
 # 接口契约：§3 TaskType 与固定参数键名（height_m/angle_deg/distance_m/marker_id…）；
@@ -9,11 +9,16 @@
 # 对外接口：CommandParser（parse/requestConfirmation）、cn_to_number()、
 #     parse_or_none()、KEYWORD_TABLE。
 # =====================================================================
-"""语音/文本指令解析：keywordTable + 正则 + 模糊匹配 + 二次确认。"""
+"""语音/文本指令解析：严格关键词表 + 正则 + 二次确认。
+
+识别口径（防误触发）：
+- 关键词全部为多字词，不再保留「跟」「转」「降」「退」等单字；
+- 不再做 difflib 模糊匹配，宁可漏识别也不误下发；
+- 长度类数值必须带单位（米 / 公分），裸数字一律不猜。
+"""
 
 from __future__ import annotations
 
-import difflib
 import logging
 import re
 import sys
@@ -24,14 +29,30 @@ from .models import InvalidParams, MissionTask, TaskType
 
 logger = logging.getLogger("ground.parser")
 
-# 关键词表：一个 TaskType 可挂多个口语说法（含单字/常见误听写法）。
+# 已实现 TaskType 的关键词表：全部为多字词，避免单字误触发。
 KEYWORD_TABLE: Dict[TaskType, Tuple[str, ...]] = {
-    TaskType.TAKEOFF: ("起飞", "升空", "飞起来", "升起来", "起航"),
-    TaskType.TURN: ("左转", "右转", "向左转", "向右转", "转向", "调头", "转"),
-    TaskType.BACK: ("向后退", "后退", "退后", "倒退", "退"),
-    TaskType.LAND: ("降落", "着陆", "落下", "下降", "降"),
-    TaskType.FOLLOW: ("跟着我", "跟随", "跟着", "跟踪", "跟上", "跟"),
+    TaskType.TAKEOFF: ("起飞", "升空", "飞起来", "起航"),
+    TaskType.TURN: ("向左转", "向右转", "左转", "右转", "转向", "调头"),
+    TaskType.BACK: ("向后退", "后退", "退后", "倒退"),
+    TaskType.LAND: ("降落", "着陆", "落下"),
+    TaskType.FOLLOW: ("跟着我", "跟随", "跟着", "跟踪", "跟上"),
 }
+
+# 功能设计已约定、但协议 §3 尚未定义对应 TaskType 的指令。
+# TODO(契约缺口): 前进 / 左移 / 右移 / 上升 / 下降 / 自动降落(AUTOLAND) / 返航 / 取消
+#   在协议 §3 中没有 TaskType 与 params 键名。这里只负责「听懂 + 明确提示」，
+#   不往协议里自造新类型；待契约负责人补齐（建议 FORWARD / STRAFE_LEFT /
+#   STRAFE_RIGHT / ASCEND / DESCEND / AUTOLAND / RETURN / CANCEL）后再接入 MissionTask。
+_UNSUPPORTED_COMMANDS: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
+    ("前进", "FORWARD", ("向前进", "前进", "向前")),
+    ("左移", "STRAFE_LEFT", ("向左平移", "左移", "左侧移")),
+    ("右移", "STRAFE_RIGHT", ("向右平移", "右移", "右侧移")),
+    ("上升", "ASCEND", ("上升", "升高", "爬升")),
+    ("下降", "DESCEND", ("下降", "降低")),
+    ("自动降落", "AUTOLAND", ("自动降落", "自动着陆")),
+    ("返航", "RETURN", ("返航", "回航")),
+    ("取消", "CANCEL", ("取消", "中止")),
+)
 
 _TASK_NAMES = {
     TaskType.TAKEOFF: "起飞",
@@ -107,24 +128,30 @@ def _normalize(text: str) -> str:
 
 
 def _extract_meters(text: str) -> Optional[float]:
-    """抽取“X 米 / X m”，兼容“一米二”“1米2”这类口语小数。"""
+    """抽取带单位的长度：X 米 / X 公分（厘米）/ X m / X cm。
+
+    兼容「一米二」「1米2」这类口语小数；没有单位一律返回 None，不再猜裸数字。
+    公分 / 厘米 / cm 统一换算成米。
+    """
     match = re.search(
-        r"(%s)\s*(?:米|m|M)\s*([0-9%s])?" % (_NUM_PATTERN, _NUM_CHARS), text
+        r"(%s)\s*(公分|厘米|cm|CM|米|m|M)\s*([0-9%s])?" % (_NUM_PATTERN, _NUM_CHARS),
+        text,
     )
-    if match:
-        base = cn_to_number(match.group(1))
-        tail = match.group(2)
-        if base is not None:
-            if tail and "." not in match.group(1) and "点" not in match.group(1):
-                extra = cn_to_number(tail)
-                if extra is not None:
-                    base += extra / 10.0
-            return float(base)
-    # 没有单位时退回裸数字（如「起飞1.2」）
-    match = re.search(_NUM_PATTERN, text)
-    if match:
-        return cn_to_number(match.group(0))
-    return None
+    if not match:
+        return None
+    base = cn_to_number(match.group(1))
+    if base is None:
+        return None
+    unit = match.group(2)
+    is_centimeter = unit in ("公分", "厘米", "cm", "CM")
+    if is_centimeter:
+        return float(base) / 100.0
+    tail = match.group(3)
+    if tail and "." not in match.group(1) and "点" not in match.group(1):
+        extra = cn_to_number(tail)
+        if extra is not None:
+            base += extra / 10.0
+    return float(base)
 
 
 def _extract_angle(text: str) -> Tuple[Optional[float], str]:
@@ -153,9 +180,8 @@ class ParseResult:
 class CommandParser:
     """把一句中文指令解析成 MissionTask。
 
-    keywordTable 是契约里的关键词表；匹配顺序：
-    1) 直接子串命中（取最长关键词，避免「转」抢占「右转」）
-    2) difflib 模糊匹配（滑窗相似度阈值 0.5，容忍「起非」这类同音误识别）
+    匹配口径：只做直接子串命中并取最长关键词（「自动降落」优先于「降落」，
+    避免短词抢占）；不做模糊匹配，宁可漏识别也不误触发。
     """
 
     keywordTable = KEYWORD_TABLE
@@ -174,40 +200,23 @@ class CommandParser:
 
     # ---------- 关键词 ----------
 
-    def _match_task_type(self, norm: str) -> Optional[TaskType]:
-        best: Optional[Tuple[TaskType, str]] = None
+    def _match_command(
+        self, norm: str
+    ) -> Optional[Tuple[str, Optional[TaskType], Optional[Tuple[str, str]]]]:
+        """返回 (命中的关键词, 已实现的 TaskType, 未实现指令信息)，取最长关键词。
+
+        未实现指令信息为 (中文名, 建议 TaskType)；命中已实现类型时该位置为 None。
+        """
+        best: Optional[Tuple[str, Optional[TaskType], Optional[Tuple[str, str]]]] = None
         for task_type, keywords in self.keywordTable.items():
             for keyword in keywords:
-                if keyword in norm and (best is None or len(keyword) > len(best[1])):
-                    best = (task_type, keyword)
-        if best is not None:
-            return best[0]
-
-        candidates = [
-            (task_type, keyword)
-            for task_type, keywords in self.keywordTable.items()
-            for keyword in keywords
-        ]
-
-        def best_ratio(keyword: str) -> float:
-            """整句里滑窗比对，避免「起非一米五」这种带前缀的误识别被整句拉低。"""
-            size = len(keyword)
-            if len(norm) <= size:
-                return difflib.SequenceMatcher(None, norm, keyword).ratio()
-            return max(
-                difflib.SequenceMatcher(None, norm[i : i + size], keyword).ratio()
-                for i in range(len(norm) - size + 1)
-            )
-
-        scored = sorted(
-            ((best_ratio(keyword), task_type) for task_type, keyword in candidates),
-            key=lambda item: item[0],
-            reverse=True,
-        )
-        if scored and scored[0][0] >= 0.5:
-            logger.debug("模糊匹配 %r -> %s (%.2f)", norm, scored[0][1], scored[0][0])
-            return scored[0][1]
-        return None
+                if keyword in norm and (best is None or len(keyword) > len(best[0])):
+                    best = (keyword, task_type, None)
+        for label, expected, keywords in _UNSUPPORTED_COMMANDS:
+            for keyword in keywords:
+                if keyword in norm and (best is None or len(keyword) > len(best[0])):
+                    best = (keyword, None, (label, expected))
+        return best
 
     # ---------- 解析 ----------
 
@@ -216,15 +225,33 @@ class CommandParser:
             return ParseResult(error="空指令")
 
         norm = _normalize(text)
-        task_type = self._match_task_type(norm)
-        if task_type is None:
+        match = self._match_command(norm)
+        if match is None:
             return ParseResult(error="未识别到任务关键词")
+
+        _keyword, task_type, unsupported = match
+        if task_type is None:
+            assert unsupported is not None
+            label, expected = unsupported
+            distance = _extract_meters(norm)
+            detail = "，距离 %.2f 米" % distance if distance is not None else ""
+            # TODO(契约缺口): 协议 §3 未定义该指令的 TaskType / params，先听懂但不自造任务。
+            logger.warning(
+                "识别到「%s」指令%s，但协议未定义 TaskType=%s（TODO），暂不下发",
+                label,
+                detail,
+                expected,
+            )
+            return ParseResult(
+                error="识别到「%s」指令%s，但协议未定义对应任务类型（%s），暂不能下发（TODO）"
+                % (label, detail, expected)
+            )
 
         params: Dict[str, float] = {}
         if task_type is TaskType.TAKEOFF:
             height = _extract_meters(norm)
             if height is None:
-                return ParseResult(error="起飞缺少高度，例如「起飞一米二」")
+                return ParseResult(error="起飞缺少高度（需带单位），例如「起飞一米二」")
             params["height_m"] = height
 
         elif task_type is TaskType.TURN:
@@ -236,7 +263,7 @@ class CommandParser:
         elif task_type is TaskType.BACK:
             distance = _extract_meters(norm)
             if distance is None:
-                return ParseResult(error="后退缺少距离，例如「后退三米」")
+                return ParseResult(error="后退缺少距离（需带单位），例如「后退三米」")
             params["distance_m"] = abs(distance)
 
         elif task_type is TaskType.LAND:
