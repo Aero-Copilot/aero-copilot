@@ -154,6 +154,72 @@ class TestGroundStationFlow(unittest.TestCase):
         self.assertEqual(station.state, GroundState.IDLE)
         self.assertIn("没听懂，请再说一次", voice.spoken)
 
+    def test_onboard_ground_only_states_are_ignored(self):
+        # 契约 §4：0/5/6 由地面产生，机载上报必须忽略，不能回退任务态。
+        for bad_state in (TaskState.PENDING, TaskState.TIMEOUT, TaskState.CANCELED):
+            station, _, _ = make_station()
+            station.handleText("起飞一米二")
+            task = station.current_task
+            station.processStatus(status_message(task.task_id, bad_state, seq=2))
+            self.assertEqual(task.state, TaskState.ACCEPTED, "state=%s" % bad_state)
+
+    def test_illegal_transition_running_back_to_accepted_ignored(self):
+        station, _, _ = make_station()
+        station.handleText("起飞一米二")
+        task = station.current_task
+
+        station.processStatus(status_message(task.task_id, TaskState.RUNNING, seq=2))
+        self.assertEqual(task.state, TaskState.RUNNING)
+
+        station.processStatus(status_message(task.task_id, TaskState.ACCEPTED, seq=3))
+        self.assertEqual(task.state, TaskState.RUNNING)
+
+    def test_status_missing_pose_is_dropped(self):
+        # 契约 §2.3：pose 必填；缺失时不能拿默认 0 位姿污染显示。
+        station, _, _ = make_station()
+        station.handleText("起飞一米二")
+        task = station.current_task
+
+        message = Message.build(
+            "status",
+            task.task_id,
+            2,
+            {"state": int(TaskState.RUNNING), "battery": 80.0, "error_code": 0},
+        )
+        station.processStatus(message)
+        self.assertEqual(task.state, TaskState.ACCEPTED)
+        self.assertIsNone(station.pose)
+        self.assertIsNone(station.battery)
+
+    def test_phase_only_meaningful_for_land(self):
+        # 契约 §2.3 / §6.2：phase 仅 LAND 时出现。
+        station, _, _ = make_station()
+        station.handleText("起飞一米二")
+        task = station.current_task
+
+        station.processStatus(
+            status_message(task.task_id, TaskState.RUNNING, seq=2, phase="ALIGN")
+        )
+        self.assertIsNone(station.landing_phase)
+
+    def test_protocol_mismatch_speaks(self):
+        # 契约 §7：主版本不一致 → 拒绝连接 + TTS「协议版本不匹配」。
+        station, _, voice = make_station()
+        station._enqueue_protocol_mismatch("2.0")
+        station._drain_events()
+        self.assertIn("协议版本不匹配", voice.spoken)
+
+    def test_link_loss_resets_to_idle_without_exiting(self):
+        station, _, voice = make_station()
+        station.handleText("起飞一米二")
+        self.assertIsNotNone(station.current_task)
+
+        station._enqueue_link(False)
+        station._drain_events()
+        self.assertEqual(station.state, GroundState.IDLE)
+        self.assertIsNone(station.current_task)
+        self.assertIn("链路断开", voice.spoken)
+
 
 if __name__ == "__main__":
     unittest.main()

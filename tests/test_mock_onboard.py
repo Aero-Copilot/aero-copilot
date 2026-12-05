@@ -64,6 +64,15 @@ class TestMockOnboardValidation(unittest.TestCase):
         self.assertEqual(sent[0].payload["code"], int(AckCode.BUSY))
         self.assertFalse(sent[0].payload["accepted"])
 
+    def test_heartbeat_uses_reserved_task_id(self):
+        mock = MockOnboard()
+        sent = []
+        mock._send_raw = lambda data: sent.append(Message.decode(data)) or True
+
+        mock._send_heartbeat()
+        self.assertEqual(sent[0].msg_type, "heartbeat")
+        self.assertEqual(sent[0].task_id, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

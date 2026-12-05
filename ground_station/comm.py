@@ -1,10 +1,12 @@
 """TCP 通信链路：NDJSON 收发、ack 超时重发、1 Hz 心跳、3 s 断链判定。
 
-契约要点（§1、§5）：
-- 地面是 server（默认 0.0.0.0:9527），机载是 client
+契约要点（§1、§5、§7）：
+- 默认地面为 server（默认 0.0.0.0:9527），机载为 client；
+  现场若改成机载热点，可切 ``mode="client"`` 由地面主动连机载（契约 §9-Q2 待定）。
 - 一行一条 JSON，按 \\n 切分并保留半包缓冲
-- ack 超时 300 ms，同 task_id / 同 seq 重发，最多 3 次
+- ack 超时 300 ms，同 task_id / 同 seq 重发，最多 3 次（1 次原发 + 3 次重发 ≈ 1.2 s）
 - 任一方向 3 s 无消息 → 地面置 IDLE 并播报断链
+- 断链不退出进程：client 模式按 1 s / 2 s / 5 s 退避自动重连，并记录第几次
 """
 
 from __future__ import annotations
@@ -15,9 +17,10 @@ import socket
 import threading
 import time
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from .models import (
+    HEARTBEAT_TASK_ID,
     MAX_LINE_BYTES,
     PROTOCOL_VERSION,
     Message,
@@ -27,6 +30,8 @@ from .models import (
 )
 
 logger = logging.getLogger("ground.comm")
+
+DEFAULT_RECONNECT_BACKOFF: Tuple[float, ...] = (1.0, 2.0, 5.0)  # 契约 §5：1/2/5 s，上限 5 s
 
 
 class LineBuffer:
@@ -88,7 +93,12 @@ class CommLink:
         heartbeat_interval: float = 1.0,
         link_timeout: float = 3.0,
         protocol_version: str = PROTOCOL_VERSION,
+        mode: str = "server",
+        reconnect_backoff: Sequence[float] = DEFAULT_RECONNECT_BACKOFF,
+        connect_timeout: float = 3.0,
     ) -> None:
+        if mode not in ("server", "client"):
+            raise ValueError("mode must be 'server' or 'client'")
         self.host = host
         self.port = port
         self.ack_timeout = ack_timeout
@@ -96,6 +106,9 @@ class CommLink:
         self.heartbeat_interval = heartbeat_interval
         self.link_timeout = link_timeout
         self.protocol_version = protocol_version
+        self.mode = mode
+        self.reconnect_backoff = tuple(reconnect_backoff) or (5.0,)
+        self.connect_timeout = connect_timeout
 
         # 业务回调
         self.on_status: Optional[Callable[[Message], None]] = None
@@ -120,32 +133,38 @@ class CommLink:
 
         self._seq = 0
         self._seq_lock = threading.Lock()
-        self._last_task_id = 0
 
         self._last_rx = 0.0
         self._link_up = False
         self._status_seq: Dict[int, int] = {}
+        self._connection_count = 0
 
     # ---------- 生命周期 ----------
 
     def start(self) -> None:
         if self._started:
             return
-        server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        try:
-            server.bind((self.host, self.port))
-        except OSError:
-            server.close()
-            raise
-        server.listen(1)
-        server.settimeout(0.5)
-        self._server = server
-        self._started = True
-        self._spawn(self._accept_loop, "comm-accept")
+        if self.mode == "client":
+            self._started = True
+            self._spawn(self._connect_loop, "comm-connect")
+        else:
+            server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                server.bind((self.host, self.port))
+            except OSError:
+                server.close()
+                raise
+            server.listen(1)
+            server.settimeout(0.5)
+            self._server = server
+            self._started = True
+            self._spawn(self._accept_loop, "comm-accept")
+            logger.info(
+                "TCP server 监听 %s:%d（NDJSON，协议 %s）", self.host, self.port, self.protocol_version
+            )
         self._spawn(self._heartbeat_loop, "comm-heartbeat")
         self._spawn(self._watchdog_loop, "comm-watchdog")
-        logger.info("TCP server 监听 %s:%d（NDJSON，协议 %s）", self.host, self.port, self.protocol_version)
 
     def stop(self) -> None:
         self._stop.set()
@@ -191,11 +210,54 @@ class CommLink:
                 except OSError:
                     pass
                 logger.info("新连接替换旧连接：%s", addr)
+            self._connection_count += 1
+            if self._connection_count > 1:
+                logger.info("机载端重连成功（第 %d 次）：%s", self._connection_count - 1, addr)
             else:
                 logger.info("机载端已连接：%s", addr)
+            # 新连接的方向 seq 从头开始，清掉旧连接的去重游标，否则重连后的 status 会被误判为重复。
+            self._status_seq.clear()
             self._last_rx = time.monotonic()
             self._set_link_up(True)
             self._spawn(lambda c=conn: self._reader_loop(c), "comm-rx")
+
+    def _connect_loop(self) -> None:
+        """client 模式（机载热点 / 现场路由）下的自动重连，退避 1/2/5 s 且不退出进程。"""
+        attempt = 0
+        while not self._stop.is_set():
+            if attempt:
+                delay = self.reconnect_backoff[
+                    min(attempt - 1, len(self.reconnect_backoff) - 1)
+                ]
+                logger.warning(
+                    "正在重连 %s:%d（第 %d 次，%.0f s 后）", self.host, self.port, attempt, delay
+                )
+                if self._stop.wait(delay):
+                    break
+            try:
+                conn = socket.create_connection(
+                    (self.host, self.port), timeout=self.connect_timeout
+                )
+            except OSError as exc:
+                attempt += 1
+                logger.warning(
+                    "连接 %s:%d 失败（第 %d 次）：%s", self.host, self.port, attempt, exc
+                )
+                continue
+
+            conn.settimeout(0.5)
+            with self._client_lock:
+                self._client = conn
+                self._client_addr = (self.host, self.port)
+            self._status_seq.clear()
+            self._last_rx = time.monotonic()
+            self._set_link_up(True)
+            logger.info("已连接 %s:%d", self.host, self.port)
+            self.sendHeartbeat()  # 契约 §5：每次重连先发 heartbeat 握手
+            attempt = 0
+            self._reader_loop(conn)
+            # 断线：reader 退出后从第 1 次重连开始退避
+            attempt = 1
 
     def _reader_loop(self, conn: socket.socket) -> None:
         buffer = LineBuffer()
@@ -349,13 +411,13 @@ class CommLink:
     def sendTask(self, task: MissionTask) -> TaskDispatchResult:
         """发送 task 并等待 ack；超时按契约原样重发（同 task_id / 同 seq）。
 
-        返回 acked=False 表示 300 ms × (3 次重发) 均未收到 ack。
+        契约 §5：300 ms 超时，最多重发 3 次 = 1 次原发 + 3 次重发（约 1.2 s）。
+        返回 acked=False 表示 4 次发送均未收到 ack。
         """
         if not self.isLinkUp():
             return TaskDispatchResult(seq=0, acked=False, accepted=False, code=None, reason="link down")
 
         seq = self._next_seq()
-        self._last_task_id = task.task_id
         message = Message.build(
             MsgType.TASK, task.task_id, seq, task.to_payload(), protocol_version=self.protocol_version
         )
@@ -373,11 +435,12 @@ class CommLink:
                         seq, True, pending.accepted, pending.code, pending.reason
                     )
                 logger.warning(
-                    "ack 超时（%d/%d）：task_id=%s seq=%s",
-                    attempt + 1,
-                    self.max_retries + 1,
+                    "ack 超时：task_id=%s seq=%s（第 %d/%d 次发送，重发上限 %d 次）",
                     task.task_id,
                     seq,
+                    attempt + 1,
+                    self.max_retries + 1,
+                    self.max_retries,
                 )
             return TaskDispatchResult(seq, False, False, None, "ack timeout")
         finally:
@@ -391,10 +454,10 @@ class CommLink:
             "state": state if state is not None else self.local_state,
             "protocol_version": self.protocol_version,
         }
-        # heartbeat 无任务，task_id 填 0（契约未明确，见 README TODO）
+        # 契约 §2.4 的心跳没有任务语义；task_id 取保留值 1（见 models.HEARTBEAT_TASK_ID）。
         message = Message.build(
             MsgType.HEARTBEAT,
-            self._last_task_id or 0,
+            HEARTBEAT_TASK_ID,
             self._next_seq(),
             payload,
             protocol_version=self.protocol_version,
@@ -417,7 +480,14 @@ class CommLink:
             silent = time.monotonic() - self._last_rx
             if silent > self.link_timeout:
                 logger.warning("链路断开：%.1f s 无任何消息", silent)
-                self._set_link_up(False)
+                if self.mode == "client":
+                    # client 模式必须断掉旧 socket，让 _connect_loop 走退避重连。
+                    with self._client_lock:
+                        conn = self._client
+                    if conn is not None:
+                        self._drop_client(conn)
+                else:
+                    self._set_link_up(False)
 
 
 def dumps_for_log(message: Message) -> str:

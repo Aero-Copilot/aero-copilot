@@ -128,6 +128,42 @@ class TestCommLink(unittest.TestCase):
         self.assertEqual(heartbeats[0].payload["state"], "ARMED")
         self.assertEqual(heartbeats[0].protocol_version, "1.0")
 
+    def test_heartbeat_task_id_is_reserved_value(self):
+        # 契约 §1 要求 task_id ∈ [1, 2147483647]，心跳用保留值 1。
+        heartbeats = []
+
+        def collect(sock, message):
+            if message.msg_type == "heartbeat":
+                heartbeats.append(message)
+
+        self._start_client(collect)
+        self.comm.sendHeartbeat()
+        self.assertTrue(wait_until(lambda: bool(heartbeats), timeout=1.0))
+        self.assertEqual(heartbeats[0].task_id, 1)
+
+    def test_major_version_mismatch_notifies_and_drops_link(self):
+        # 契约 §7：主版本不一致 → 拒绝连接，通知上层。
+        events = []
+        self.comm.on_protocol_mismatch = events.append
+
+        def run():
+            sock = socket.create_connection(("127.0.0.1", self.port), timeout=2.0)
+            try:
+                message = Message.build(
+                    "heartbeat", 1, 1, {"state": "IDLE"}, protocol_version="2.0"
+                )
+                sock.sendall(message.encode())
+                time.sleep(0.2)
+            finally:
+                sock.close()
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        self.threads.append(thread)
+
+        self.assertTrue(wait_until(lambda: events == ["2.0"], timeout=1.0))
+        self.assertTrue(wait_until(lambda: not self.comm.isLinkUp(), timeout=1.0))
+
 
     def test_link_timeout_marks_down_after_silence(self):
         port = free_port()
@@ -146,6 +182,64 @@ class TestCommLink(unittest.TestCase):
         self.assertFalse(comm.isLinkUp())
         sock.close()
         comm.stop()
+
+
+class TestClientModeReconnect(unittest.TestCase):
+    """契约 §5：断链后按 1 s / 2 s / 5 s 退避重连，且不能让进程退出。"""
+
+    def test_reconnects_after_disconnect_and_sends_heartbeat_handshake(self):
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        listener.settimeout(2.0)
+        port = listener.getsockname()[1]
+
+        events = []
+        comm = CommLink(
+            host="127.0.0.1",
+            port=port,
+            mode="client",
+            reconnect_backoff=(0.02, 0.04, 0.05),
+            heartbeat_interval=10.0,
+            link_timeout=3.0,
+        )
+        comm.on_link_change = events.append
+        conn = None
+        conn2 = None
+        try:
+            comm.start()
+            conn, _ = listener.accept()
+            self.assertTrue(wait_until(comm.isLinkUp, timeout=1.0))
+
+            conn.close()
+            self.assertTrue(wait_until(lambda: not comm.isLinkUp(), timeout=1.0))
+
+            # 自动重连成功，不需要重启 CommLink，进程也不会退出
+            conn2, _ = listener.accept()
+            self.assertTrue(wait_until(comm.isLinkUp, timeout=1.0))
+            self.assertIn(True, events)
+            self.assertIn(False, events)
+
+            # 契约 §5：每次重连先发 heartbeat 握手
+            buffer = LineBuffer()
+            messages = []
+            conn2.settimeout(1.0)
+            while not messages:
+                chunk = conn2.recv(4096)
+                self.assertTrue(chunk, "重连后应收到 heartbeat 握手")
+                for line in buffer.feed(chunk):
+                    messages.append(Message.decode(line))
+            self.assertEqual(messages[0].msg_type, "heartbeat")
+        finally:
+            comm.stop()
+            for sock in (conn, conn2, listener):
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+        self.assertFalse(comm.isLinkUp())
 
 
 if __name__ == "__main__":

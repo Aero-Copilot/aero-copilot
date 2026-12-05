@@ -17,6 +17,15 @@ from typing import Any, Dict, Optional, Tuple
 PROTOCOL_VERSION = "1.0"
 MAX_LINE_BYTES = 4096  # 契约：单行 ≤ 4 KB
 
+# 契约 §1：task_id 取值 1–2147483647。
+TASK_ID_MIN = 1
+TASK_ID_MAX = 2147483647
+
+# 契约 §1 要求所有消息都带 1–2147483647 的 task_id，但 §2.4 的心跳没有任务语义。
+# 地面任务 id 从 1001 起分配，故保留 1 作为「无任务心跳」的 task_id。
+# TODO(契约缺口): §2.4 未定义心跳 task_id 的取法，需与机载负责人确认（见契约 §9）。
+HEARTBEAT_TASK_ID = 1
+
 
 def now_ms() -> int:
     """Unix 毫秒（发送端时钟）。"""
@@ -48,7 +57,7 @@ class TaskType(str, Enum):
 
 
 class TaskState(IntEnum):
-    """契约 §4：任务状态（地面 + 机载共用）。"""
+    """契约 §4：任务状态（地面 + 机载共用），共 7 态。"""
 
     PENDING = 0
     ACCEPTED = 1
@@ -57,6 +66,43 @@ class TaskState(IntEnum):
     FAILED = 4
     TIMEOUT = 5
     CANCELED = 6
+
+    @property
+    def is_terminal(self) -> bool:
+        """契约 §4：3/4/5/6 为终态，不得回到 2。"""
+        return self in _TERMINAL_STATES
+
+    @classmethod
+    def can_transition(cls, current: "TaskState", new: "TaskState") -> bool:
+        """只允许契约 §4 列出的流转；同态视为幂等重发。"""
+        if current == new:
+            return True
+        return new in _TRANSITIONS.get(current, frozenset())
+
+
+# 契约 §4「合法流转」：0→1→2→3；0→5；1→5；2→4；2→6；1→6。
+_TRANSITIONS: Dict[TaskState, frozenset] = {
+    TaskState.PENDING: frozenset({TaskState.ACCEPTED, TaskState.TIMEOUT}),
+    TaskState.ACCEPTED: frozenset(
+        {TaskState.RUNNING, TaskState.TIMEOUT, TaskState.CANCELED}
+    ),
+    TaskState.RUNNING: frozenset(
+        {TaskState.SUCCEEDED, TaskState.FAILED, TaskState.CANCELED}
+    ),
+    TaskState.SUCCEEDED: frozenset(),
+    TaskState.FAILED: frozenset(),
+    TaskState.TIMEOUT: frozenset(),
+    TaskState.CANCELED: frozenset(),
+}
+
+_TERMINAL_STATES = frozenset(
+    {
+        TaskState.SUCCEEDED,
+        TaskState.FAILED,
+        TaskState.TIMEOUT,
+        TaskState.CANCELED,
+    }
+)
 
 
 class GroundState(str, Enum):
@@ -127,7 +173,8 @@ TASK_PARAMS: Dict[TaskType, Dict[str, ParamSpec]] = {
         "max_descent_mps": ParamSpec(False, 0.1, 1.0, 0.3),
     },
     TaskType.FOLLOW: {
-        # 契约表写「必填 是 / 默认 1.5」，实现上缺省即填 1.5，避免演示时误拒。
+        # TODO(契约冲突): §6.1 表格把 follow_distance_m 标为「必填 是」，同时又给默认 1.5。
+        # 当前按“有默认值”实现为可选、缺省填 1.5，待契约负责人裁决（见 README 待确认项）。
         "follow_distance_m": ParamSpec(False, 0.8, 3.0, 1.5),
         "follow_speed_mps": ParamSpec(False, 0.2, 1.0, 0.5),
         "height_m": ParamSpec(False, 0.5, 2.0, 1.0),
@@ -192,7 +239,7 @@ class MissionTask:
         """返回 (是否合法, 原因)。不合法时原因可直接写进 ack.reason。"""
         if isinstance(self.task_id, bool) or not isinstance(self.task_id, int):
             return False, "task_id must be int"
-        if not (1 <= self.task_id <= 2147483647):
+        if not (TASK_ID_MIN <= self.task_id <= TASK_ID_MAX):
             return False, "task_id out of range"
 
         if not isinstance(self.task_type, TaskType):
@@ -375,9 +422,9 @@ class Message:
             raise ProtocolError("msg_type must be string")
         if isinstance(obj["task_id"], bool) or not isinstance(obj["task_id"], int):
             raise ProtocolError("task_id must be int")
-        # heartbeat 没有任务，task_id 允许填 0（契约未明确，见 README TODO）
-        if obj["task_id"] < 0:
-            raise ProtocolError("task_id must be >= 0")
+        # 契约 §1：task_id ∈ [1, 2147483647]，心跳也没有例外。
+        if not (TASK_ID_MIN <= obj["task_id"] <= TASK_ID_MAX):
+            raise ProtocolError("task_id out of range: %s" % (obj["task_id"],))
         if isinstance(obj["seq"], bool) or not isinstance(obj["seq"], int) or obj["seq"] < 0:
             raise ProtocolError("seq must be int >= 0")
         if isinstance(obj["ts"], bool) or not isinstance(obj["ts"], int):

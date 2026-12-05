@@ -1,6 +1,7 @@
 """地面站状态机与事件循环。
 
-状态流转：IDLE → ARMED → TARGET → FLYING / FOLLOWING / LANDING → PATROL → …
+展示态流转：IDLE → ARMED → TARGET → FLYING / FOLLOWING / LANDING → PATROL → …
+（展示态只用于终端/UI；协议任务态严格按契约 §4 的 7 态流转）
 - ARMED：指令已通过二次确认
 - TARGET：已下发、等待 ack
 - FLYING / FOLLOWING / LANDING：ack 通过、执行中
@@ -15,7 +16,7 @@ import queue
 import sys
 import threading
 import time
-from typing import Any, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 from .comm import CommLink, TaskDispatchResult
 from .models import (
@@ -32,6 +33,9 @@ from .parser import CommandParser
 from .voice import VoiceManager
 
 logger = logging.getLogger("ground.station")
+
+# 契约 §2.3：status.pose 的必填字段。
+_POSE_FIELDS = ("x", "y", "z", "timestamp", "distance", "yaw_error")
 
 _TASK_LABELS = {
     TaskType.TAKEOFF: "起飞",
@@ -92,6 +96,7 @@ class GroundStation:
 
         self.comm.on_status = self._enqueue_status
         self.comm.on_link_change = self._enqueue_link
+        self.comm.on_protocol_mismatch = self._enqueue_protocol_mismatch
         try:
             self.comm.local_state = self.state.value
         except AttributeError:
@@ -147,6 +152,9 @@ class GroundStation:
             logger.warning("task %s 未收到 ack（%s）", task.task_id, dispatch.reason)
             return
         if not dispatch.accepted:
+            # TODO(契约缺口): §4 没有定义「ack 明确拒绝」对应的终态：
+            # 0→5 是 ack 超时，而 4 约定为机载产生。当前本地记 FAILED 仅用于展示，
+            # 等契约负责人裁定（候选：5 / 新增拒绝态）。不自造线上消息。
             task.state = TaskState.FAILED
             self._finish_task(task)
             self._set_state(GroundState.IDLE)
@@ -179,26 +187,44 @@ class GroundStation:
             logger.debug("忽略非当前任务的 status：task_id=%s", message.task_id)
             return
 
-        try:
-            task_state = TaskState(int(payload.get("state")))
-        except (TypeError, ValueError):
-            logger.warning("非法 status.state=%r", payload.get("state"))
+        if not self._validate_status(payload):
+            return
+
+        task_state = TaskState(int(payload["state"]))
+        if task_state in (TaskState.PENDING, TaskState.TIMEOUT, TaskState.CANCELED):
+            # 契约 §4：0/5/6 由地面产生，机载只应上报 1/2/3/4。
+            logger.warning(
+                "机载上报了地面侧状态 state=%s，忽略（task_id=%s）",
+                int(task_state),
+                message.task_id,
+            )
+            return
+        if not TaskState.can_transition(task.state, task_state):
+            # 契约 §4：3/4/5/6 为终态；只允许 0→1→2→3、0→5、1→5、2→4、2→6、1→6。
+            logger.warning(
+                "非法状态流转 %s -> %s（task_id=%s），忽略该 status",
+                task.state.name,
+                task_state.name,
+                message.task_id,
+            )
             return
 
         self.last_status = message
         self._last_status_at = time.monotonic()
-        if isinstance(payload.get("pose"), dict):
-            self.pose = Pose.from_dict(payload["pose"])
-        if isinstance(payload.get("battery"), (int, float)):
-            self.battery = float(payload["battery"])
-        if isinstance(payload.get("error_code"), int):
-            self.error_code = int(payload["error_code"])
+        self.pose = Pose.from_dict(payload["pose"])
+        self.battery = float(payload["battery"])
+        self.error_code = int(payload["error_code"])
+
+        # 契约 §2.3 / §6.2：phase 只在 LAND 时出现。
         phase = payload.get("phase")
-        if phase:
+        if task.task_type is TaskType.LAND and phase:
             try:
                 self.landing_phase = LandingPhase(phase)
             except ValueError:
+                logger.warning("未知 landing phase=%r，忽略", phase)
                 self.landing_phase = None
+        elif phase:
+            logger.warning("非 LAND 任务收到 phase=%r，忽略", phase)
 
         task.state = task_state
 
@@ -236,8 +262,38 @@ class GroundStation:
             self.voice.speak("%s，错误码 %s" % (label, code))
             return
 
-        # 0/5/6 不应由机载上报，记录但不改状态
-        logger.debug("忽略非机载终态 status.state=%s", task_state)
+    @staticmethod
+    def _validate_status(payload: Dict[str, Any]) -> bool:
+        """按契约 §2.3 校验 status 必填字段；非法整条丢弃，避免用默认值污染位姿。"""
+        raw_state = payload.get("state")
+        if isinstance(raw_state, bool) or not isinstance(raw_state, int) or raw_state not in range(7):
+            logger.warning("非法 status.state=%r，丢弃整条 status", raw_state)
+            return False
+
+        pose = payload.get("pose")
+        if not isinstance(pose, dict):
+            logger.warning("status 缺少 pose 对象，丢弃")
+            return False
+        for key in _POSE_FIELDS:
+            value = pose.get(key)
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                logger.warning("status.pose.%s 非法（%r），丢弃", key, value)
+                return False
+
+        battery = payload.get("battery")
+        if (
+            isinstance(battery, bool)
+            or not isinstance(battery, (int, float))
+            or not 0.0 <= float(battery) <= 100.0
+        ):
+            logger.warning("status.battery 非法（%r），丢弃", battery)
+            return False
+
+        error_code = payload.get("error_code")
+        if isinstance(error_code, bool) or not isinstance(error_code, int):
+            logger.warning("status.error_code 非法（%r），丢弃", error_code)
+            return False
+        return True
 
     def runEventLoop(self) -> None:
         """轮询识别结果 + 通信事件 + 超时检查 + 状态行刷新。"""
@@ -279,6 +335,9 @@ class GroundStation:
     def _enqueue_link(self, up: bool) -> None:
         self._events.put(("link", up))
 
+    def _enqueue_protocol_mismatch(self, version: str) -> None:
+        self._events.put(("protocol", version))
+
     def _drain_events(self) -> None:
         while True:
             try:
@@ -289,6 +348,10 @@ class GroundStation:
                 self.processStatus(payload)
             elif kind == "link":
                 self._handle_link_change(bool(payload))
+            elif kind == "protocol":
+                # 契约 §7：主版本不一致拒绝连接并播报「协议版本不匹配」。
+                logger.error("协议主版本不匹配（机载 %s），已断开", payload)
+                self.voice.speak("协议版本不匹配")
 
     def _handle_link_change(self, up: bool) -> None:
         self.link_up = up
@@ -296,6 +359,8 @@ class GroundStation:
             logger.info("链路已连接")
             return
         logger.warning("链路断开，任务作废并回到 IDLE")
+        # TODO(契约缺口): §4 定义了 CANCELED(6) / §5 提到「机载收到 CANCELED 后 stop() 悬停」，
+        # 但没有定义 CANCELED 的消息体与 msg_type；此处暂不发送、不自造格式（待 §9-Q3 决策）。
         if self.current_task is not None:
             self.current_task.state = TaskState.TIMEOUT
             self.current_task = None
@@ -308,6 +373,10 @@ class GroundStation:
             return
         if time.monotonic() > self._deadline:
             task = self.current_task
+            # TODO(契约冲突): §5 要求执行超时地面置 state=5，但 §4 的合法流转只列了
+            # 0→5 / 1→5，没有 2→5（RUNNING 超时）。当前按 §5 执行，待契约负责人裁决。
+            # TODO(契约缺口): §5 还要求机载收到 CANCELED 后 stop()，但 CANCELED 消息体未定义，
+            # 故此处只置 TIMEOUT，不发送、不自造格式。
             task.state = TaskState.TIMEOUT
             logger.warning("task %s 执行超时（地面判定 state=5）", task.task_id)
             self._finish_task(task)
@@ -356,7 +425,10 @@ class GroundStation:
         if self.current_task is not None and self._last_status_at:
             age = now - self._last_status_at
             if age > 0.5:
+                # 契约 §5：周期上报低于 2 Hz（>500 ms）视为异常，地面标黄。
                 stale = " status=stale(%.1fs)" % age
+                if sys.stdout.isatty():
+                    stale = "\033[33m%s\033[0m" % stale
 
         line = "[%s] link=%s task=%s z=%s dist=%.2fm yaw=%.1f° batt=%s err=%d%s" % (
             self.state.value,

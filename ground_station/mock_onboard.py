@@ -14,6 +14,7 @@ from typing import Dict, Optional, Tuple
 
 from .comm import LineBuffer
 from .models import (
+    HEARTBEAT_TASK_ID,
     PROTOCOL_VERSION,
     AckCode,
     ErrorCode,
@@ -118,7 +119,7 @@ class MockOnboard:
             except OSError as exc:
                 delay = backoff[min(attempt, len(backoff) - 1)]
                 attempt += 1
-                logger.info("连接地面失败（%s），%0.0f s 后重试", exc, delay)
+                logger.info("连接地面失败（第 %d 次：%s），%0.0f s 后重试", attempt, exc, delay)
                 self._stop.wait(delay)
                 continue
 
@@ -371,9 +372,9 @@ class MockOnboard:
     def _send_heartbeat(self) -> None:
         with self._task_lock:
             busy = self._task is not None
-            task_id = self._task.task_id if self._task is not None else 0
         payload = {"state": int(TaskState.RUNNING if busy else TaskState.PENDING), "protocol_version": PROTOCOL_VERSION}
-        message = Message.build(MsgType.HEARTBEAT, task_id, self._next_seq(), payload)
+        # 契约 §2.4：心跳没有任务语义，task_id 取保留值 1（与地面侧 HEARTBEAT_TASK_ID 一致）。
+        message = Message.build(MsgType.HEARTBEAT, HEARTBEAT_TASK_ID, self._next_seq(), payload)
         self._send_raw(message.encode())
 
     def _heartbeat_loop(self) -> None:
