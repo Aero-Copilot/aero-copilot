@@ -39,22 +39,36 @@ def is_follow_exit(text: str) -> bool:
     return _FOLLOW_EXIT.fullmatch(text.strip()) is not None
 
 
+_STOP_COMMAND = re.compile(
+    r"(?:停止|停下|停住|急停|紧急停止)"
+    r"[\s，,。.!！?？、;；:：…—-]*"
+)
+
+
+def is_stop_command(text: str) -> bool:
+    """「停止」类指令（非「停止跟随」——后者由 is_follow_exit 先命中）。"""
+    return _STOP_COMMAND.fullmatch((text or "").strip()) is not None
+
+
+# 前进/后退共用 TaskType.FORWARD，用 distance_m 符号区分方向。
+_FORWARD_KEYWORDS = ("往前走", "向前走", "向前进", "前进", "向前")
+_BACKWARD_KEYWORDS = ("往后退", "向后退", "后退", "退后", "倒退", "向后", "往后")
+
 # 已实现 TaskType 的关键词表：全部为多字词，避免单字误触发。
 KEYWORD_TABLE: Dict[TaskType, Tuple[str, ...]] = {
     TaskType.TAKEOFF: ("起飞", "升空", "飞起来", "起航"),
     TaskType.TURN: ("向左转", "向右转", "左转", "右转", "转向", "调头"),
-    TaskType.BACK: ("向后退", "后退", "退后", "倒退"),
+    TaskType.FORWARD: _FORWARD_KEYWORDS + _BACKWARD_KEYWORDS,
     TaskType.LAND: ("降落", "着陆", "落下"),
     TaskType.FOLLOW: ("跟着我", "跟随", "跟着", "跟踪", "跟上"),
 }
 
 # 功能设计已约定、但协议 §3 尚未定义对应 TaskType 的指令。
-# TODO(契约缺口): 前进 / 左移 / 右移 / 上升 / 下降 / 自动降落(AUTOLAND) / 返航 / 取消
+# TODO(契约缺口): 左移 / 右移 / 上升 / 下降 / 自动降落(AUTOLAND) / 返航 / 取消
 #   在协议 §3 中没有 TaskType 与 params 键名。这里只负责「听懂 + 明确提示」，
-#   不往协议里自造新类型；待契约负责人补齐（建议 FORWARD / STRAFE_LEFT /
+#   不往协议里自造新类型；待契约负责人补齐（建议 STRAFE_LEFT /
 #   STRAFE_RIGHT / ASCEND / DESCEND / AUTOLAND / RETURN / CANCEL）后再接入 MissionTask。
 _UNSUPPORTED_COMMANDS: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
-    ("前进", "FORWARD", ("向前进", "前进", "向前")),
     ("左移", "STRAFE_LEFT", ("向左平移", "左移", "左侧移")),
     ("右移", "STRAFE_RIGHT", ("向右平移", "右移", "右侧移")),
     ("上升", "ASCEND", ("上升", "升高", "爬升")),
@@ -68,8 +82,10 @@ _TASK_NAMES = {
     TaskType.TAKEOFF: "起飞",
     TaskType.TURN: "转向",
     TaskType.BACK: "后退",
+    TaskType.FORWARD: "移动",
     TaskType.LAND: "降落",
     TaskType.FOLLOW: "跟随",
+    TaskType.STOP: "停止",
 }
 
 _CN_DIGITS = {
@@ -270,11 +286,12 @@ class CommandParser:
                 return ParseResult(error="转向缺少角度，例如「右转90度」")
             params["angle_deg"] = -angle if ("左" in direction or "逆" in norm) else angle
 
-        elif task_type is TaskType.BACK:
+        elif task_type is TaskType.FORWARD:
             distance = _extract_meters(norm)
             if distance is None:
-                return ParseResult(error="后退缺少距离（需带单位），例如「后退三米」")
-            params["distance_m"] = abs(distance)
+                return ParseResult(error="移动缺少距离（需带单位），例如「前进三米」「后退三米」")
+            backward = any(keyword in norm for keyword in _BACKWARD_KEYWORDS)
+            params["distance_m"] = -abs(distance) if backward else abs(distance)
 
         elif task_type is TaskType.LAND:
             marker = self._extract_marker(norm)

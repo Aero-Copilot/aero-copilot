@@ -64,6 +64,36 @@ class TestMissionTaskValidation(unittest.TestCase):
         with self.assertRaises(InvalidParams):
             MissionTask.from_payload(1002, {"task_type": "TAKEOFF", "params": {"height_m": 9}})
 
+    def test_forward_bounds(self):
+        # distance_m 有符号：正=前进、负=后退，|distance_m| ∈ [0.1, 5.0]
+        self.assertTrue(make_task(TaskType.FORWARD, {"distance_m": 3.0}).isValid())
+        self.assertTrue(make_task(TaskType.FORWARD, {"distance_m": -3.0}).isValid())
+        self.assertTrue(make_task(TaskType.FORWARD, {"distance_m": 0.1}).isValid())
+        self.assertFalse(make_task(TaskType.FORWARD, {"distance_m": 0.05}).isValid())
+        self.assertFalse(make_task(TaskType.FORWARD, {"distance_m": -0.05}).isValid())
+        self.assertFalse(make_task(TaskType.FORWARD, {"distance_m": 0.0}).isValid())
+        self.assertFalse(make_task(TaskType.FORWARD, {"distance_m": 6.0}).isValid())
+        self.assertFalse(make_task(TaskType.FORWARD, {"distance_m": -6.0}).isValid())
+
+    def test_stop_validation(self):
+        stop = make_task(TaskType.STOP, {"target_task_id": 1004}, task_id=1005)
+        self.assertTrue(stop.isValid())
+        # 自引用拒绝
+        self.assertFalse(make_task(TaskType.STOP, {"target_task_id": 1005}, task_id=1005).isValid())
+        # 非整数拒绝
+        self.assertFalse(make_task(TaskType.STOP, {"target_task_id": 1004.5}).isValid())
+        # 越界拒绝
+        self.assertFalse(make_task(TaskType.STOP, {"target_task_id": 0}).isValid())
+
+    def test_forward_and_stop_from_payload(self):
+        forward = MissionTask.from_payload(1001, {"task_type": "FORWARD", "params": {"distance_m": -3.5}})
+        self.assertEqual(forward.task_type, TaskType.FORWARD)
+        self.assertAlmostEqual(forward.params["distance_m"], -3.5)
+
+        stop = MissionTask.from_payload(1002, {"task_type": "STOP", "params": {"target_task_id": 1001}})
+        self.assertEqual(stop.task_type, TaskType.STOP)
+        self.assertAlmostEqual(stop.params["target_task_id"], 1001.0)
+
 
 class TestTaskStateMachine(unittest.TestCase):
     """契约 §4：7 态 + 合法流转 + 终态不可回退。"""

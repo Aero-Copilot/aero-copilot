@@ -48,6 +48,52 @@ class TestMockOnboardValidation(unittest.TestCase):
         self.assertAlmostEqual(task.params["follow_distance_m"], 1.5)
         self.assertEqual(reason, "")
 
+    def test_forward_valid(self):
+        task, code, reason = MockOnboard.validateTask(
+            task_message(task_type="FORWARD", params={"distance_m": -3.0})
+        )
+        self.assertIsNotNone(task)
+        self.assertEqual(code, int(AckCode.OK))
+        self.assertEqual(task.task_type, TaskType.FORWARD)
+        self.assertAlmostEqual(task.params["distance_m"], -3.0)
+        self.assertEqual(reason, "")
+
+    def test_stop_target_mismatch_rejected_4002(self):
+        mock = MockOnboard()
+        mock._task = None  # 无活动任务
+        sent = []
+        mock._send_raw = lambda data: sent.append(Message.decode(data)) or True
+        mock._handle_task(
+            task_message(task_id=1002, seq=2, task_type="STOP", params={"target_task_id": 1001})
+        )
+        self.assertEqual(sent[0].msg_type, "ack")
+        self.assertFalse(sent[0].payload["accepted"])
+        self.assertEqual(sent[0].payload["code"], int(AckCode.BAD_PARAMS))
+
+    def test_stop_confirms_matching_target(self):
+        import threading
+        from ground_station.models import MissionTask
+
+        mock = MockOnboard()
+        follow = MissionTask(
+            task_id=1001, task_type=TaskType.FOLLOW, params={"follow_distance_m": 1.5}
+        ).with_defaults()
+        mock._task = follow
+        abort = threading.Event()
+        mock._abort_event = abort
+        sent = []
+        mock._send_raw = lambda data: sent.append(Message.decode(data)) or True
+
+        mock._handle_task(
+            task_message(task_id=1002, seq=2, task_type="STOP", params={"target_task_id": 1001})
+        )
+        self.assertTrue(abort.is_set())
+        self.assertEqual(sent[0].msg_type, "ack")
+        self.assertTrue(sent[0].payload["accepted"])
+        statuses = [item for item in sent if item.msg_type == "status"]
+        self.assertEqual([item.payload["state"] for item in statuses], [1, 2, 3])
+        self.assertEqual(statuses[-1].task_id, 1002)
+
     def test_duplicate_task_only_acks_again(self):
         mock = MockOnboard(time_scale=0.01)
         sent = []

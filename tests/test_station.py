@@ -14,7 +14,7 @@
 import unittest
 
 from ground_station.comm import TaskDispatchResult
-from ground_station.models import GroundState, Message, TaskState
+from ground_station.models import GroundState, Message, TaskState, TaskType
 from ground_station.parser import CommandParser
 from ground_station.station import GroundStation
 
@@ -166,12 +166,55 @@ class TestGroundStationFlow(unittest.TestCase):
         self.assertIs(station.current_task, task)
         station.processStatus(status_message(task.task_id, TaskState.RUNNING))
         station.handleText("退出跟随")
+        # 原跟随任务被取消，随后下发 STOP 等待机载确认
+        self.assertEqual(task.state, TaskState.CANCELED)
+        self.assertEqual(len(comm.sent), 2)
+        stop_task = station.current_task
+        self.assertIsNotNone(stop_task)
+        self.assertEqual(stop_task.task_type, TaskType.STOP)
+        self.assertAlmostEqual(stop_task.params["target_task_id"], float(task.task_id))
+        self.assertTrue(any("地面已退出跟随" in text for text in voice.spoken))
+
+    def test_follow_exit_stop_confirmation(self):
+        # 机载以 STOP 自身终态 3 作为明确的停止确认
+        station, comm, voice = make_station()
+        station.handleText("跟着我")
+        follow = station.current_task
+        station.processStatus(status_message(follow.task_id, TaskState.RUNNING))
+        station.handleText("退出跟随")
+        stop = station.current_task
+        self.assertEqual(stop.task_type, TaskType.STOP)
+        station.processStatus(status_message(stop.task_id, TaskState.RUNNING, seq=2))
+        station.processStatus(status_message(stop.task_id, TaskState.SUCCEEDED, seq=3))
         self.assertIsNone(station.current_task)
-        self.assertEqual(task.state, TaskState.CANCELED)
+        self.assertEqual(station.last_task.state, TaskState.SUCCEEDED)
+        self.assertIn("机载已停止", voice.spoken)
+
+    def test_stop_timeout_not_confirmed(self):
+        from unittest.mock import patch
+        station, comm, voice = make_station()
+        with patch("ground_station.station.time.monotonic", return_value=100):
+            station.handleText("跟着我")
+            station.handleText("退出跟随")
+        stop = station.current_task
+        self.assertEqual(stop.task_type, TaskType.STOP)
+        with patch("ground_station.station.time.monotonic", return_value=103):
+            station._check_timeouts()
+        self.assertEqual(station.last_task.state, TaskState.TIMEOUT)
+        self.assertIsNone(station.current_task)
+        self.assertIn("机载停止未确认", voice.spoken)
+
+    def test_forward_dispatches_signed_distance(self):
+        station, comm, _ = make_station()
+        station.handleText("前进三米")
         self.assertEqual(len(comm.sent), 1)
-        self.assertIn("机载停止未确认", voice.spoken[-1])
-        station.processStatus(status_message(task.task_id, TaskState.RUNNING, seq=2))
-        self.assertEqual(task.state, TaskState.CANCELED)
+        self.assertEqual(comm.sent[0].task_type, TaskType.FORWARD)
+        self.assertAlmostEqual(comm.sent[0].params["distance_m"], 3.0)
+
+        station2, comm2, _ = make_station()
+        station2.handleText("后退两米")
+        self.assertEqual(comm2.sent[0].task_type, TaskType.FORWARD)
+        self.assertAlmostEqual(comm2.sent[0].params["distance_m"], -2.0)
 
     def test_follow_deadline_is_local_and_does_not_slide(self):
         from unittest.mock import patch

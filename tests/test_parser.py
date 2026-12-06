@@ -44,10 +44,28 @@ class TestCommandParser(unittest.TestCase):
         self.assertAlmostEqual(left.params["angle_deg"], -45.0)
 
     def test_back_distance(self):
+        # 后退统一映射到 FORWARD，distance_m 为负
         task = self.parser.parse("后退三点五米", 1004).task
         self.assertIsNotNone(task)
-        self.assertEqual(task.task_type, TaskType.BACK)
-        self.assertAlmostEqual(task.params["distance_m"], 3.5)
+        self.assertEqual(task.task_type, TaskType.FORWARD)
+        self.assertAlmostEqual(task.params["distance_m"], -3.5)
+
+    def test_forward_distance_sign_and_phrasings(self):
+        forward = self.parser.parse("前进三米", 1020).task
+        self.assertEqual(forward.task_type, TaskType.FORWARD)
+        self.assertAlmostEqual(forward.params["distance_m"], 3.0)
+
+        arabic = self.parser.parse("前进3米", 1021).task
+        self.assertAlmostEqual(arabic.params["distance_m"], 3.0)
+
+        colloquial = self.parser.parse("前进三米五", 1022).task
+        self.assertAlmostEqual(colloquial.params["distance_m"], 3.5)
+
+        backward = self.parser.parse("向后退三米", 1023).task
+        self.assertAlmostEqual(backward.params["distance_m"], -3.0)
+
+        backward2 = self.parser.parse("往后退三米", 1024).task
+        self.assertAlmostEqual(backward2.params["distance_m"], -3.0)
 
     def test_land_marker_and_default_speed(self):
         task = self.parser.parse("降落到七号码", 1005).task
@@ -101,7 +119,8 @@ class TestCommandParser(unittest.TestCase):
     def test_centimeter_unit(self):
         back = self.parser.parse("后退三十公分", 1012).task
         self.assertIsNotNone(back)
-        self.assertAlmostEqual(back.params["distance_m"], 0.3)
+        self.assertEqual(back.task_type, TaskType.FORWARD)
+        self.assertAlmostEqual(back.params["distance_m"], -0.3)
 
         takeoff = self.parser.parse("起飞一百二十厘米", 1013).task
         self.assertIsNotNone(takeoff)
@@ -110,8 +129,6 @@ class TestCommandParser(unittest.TestCase):
     def test_movement_commands_recognized_but_not_dispatched(self):
         # 功能设计有这些指令，但协议 §3 未定义 TaskType：应明确提示而不是误判/乱下发。
         cases = {
-            "前进 3.5 米": "前进",
-            "前进3.5米": "前进",
             "左移两米": "左移",
             "右移 1 米": "右移",
             "上升一米": "上升",
@@ -127,12 +144,21 @@ class TestCommandParser(unittest.TestCase):
                 self.assertIn(label, result.error)
                 self.assertIn("未定义", result.error)
 
-    def test_forward_with_distance_reports_parsed_distance(self):
-        # 「前进 3.5 米」不能再被当成起飞；要识别为位移指令并报出距离。
+    def test_forward_with_distance(self):
+        # 「前进 3.5 米」现在应解析为 FORWARD，distance_m=3.5
         result = self.parser.parse("前进 3.5 米", 1015)
-        self.assertFalse(result.ok)
-        self.assertIn("前进", result.error)
-        self.assertIn("3.50 米", result.error)
+        self.assertTrue(result.ok, result.error)
+        self.assertEqual(result.task.task_type, TaskType.FORWARD)
+        self.assertAlmostEqual(result.task.params["distance_m"], 3.5)
+
+    def test_stop_command_keywords(self):
+        from ground_station.parser import is_stop_command
+        for text in ("停止", "停下", "停住", "急停", "紧急停止", "停止！"):
+            with self.subTest(text=text):
+                self.assertTrue(is_stop_command(text))
+        for text in ("停止跟随", "停止三米", "不要停止"):
+            with self.subTest(text=text):
+                self.assertFalse(is_stop_command(text))
 
     def test_autoland_is_not_marker_landing(self):
         result = self.parser.parse("自动降落七号码", 1016)
