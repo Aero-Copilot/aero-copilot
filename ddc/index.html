@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#edf2ee">
+  <title>AeroCopilot · 语音地面站</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="voice.js" defer></script>
+  <script src="ui.js" defer></script>
+</head>
+<body>
+  <header class="mast"><div class="wrap top"><a class="brand" href="#main" aria-label="AeroCopilot 主面板"><span class="logo" aria-hidden="true"><svg viewBox="0 0 32 32"><path d="m5 24 10-18 12 18h-6l-6-9-5 9z" fill="currentColor"/><path d="M15 21h3l2 3h-7z" fill="currentColor"/></svg></span>Aero<span>Copilot</span></a><span class="station">GROUND STATION <b>/</b> 本地控制台</span></div></header>
+  <main class="wrap" id="main">
+    <section class="intro" aria-labelledby="title"><div><p class="overline"><i></i> FLIGHT OPERATIONS</p><h1 id="title">语音地面站</h1><p>用一句短指令操作飞行器。先核对，再发送。</p></div>
+      <svg class="drawing" viewBox="0 0 280 100" fill="none" aria-hidden="true"><g stroke="currentColor"><path opacity=".2" stroke-dasharray="3 5" d="M0 51h277M139 0v100"/><g stroke-width="1.6" transform="translate(139 49) rotate(-9)"><path d="m-13 -9-42-19m46 26-41-19m66 9 37-19m-37 27 40-19m-69 29-40 20m42-13-38 20m66-29 41 17m-45-10 37 20"/><rect x="-16" y="-18" width="32" height="38" rx="10"/><rect x="-9" y="-11" width="18" height="22" rx="5"/><ellipse cx="-56" cy="-29" rx="30" ry="9"/><ellipse cx="54" cy="-28" rx="30" ry="9"/><ellipse cx="-55" cy="30" rx="30" ry="9"/><ellipse cx="54" cy="30" rx="30" ry="9"/><path d="m-67-31 22 4m87-3 22 4m-130 54 22 4m86-4 22 4"/></g></g></svg>
+    </section>
+    <div class="grid">
+      <section class="panel console" aria-labelledby="console-title"><div class="panel-head"><div><p class="kicker">01 / COMMAND</p><h2 id="console-title">指令工作台</h2></div><span class="tag">人工确认</span></div>
+        <button id="voiceToggle" type="button" aria-pressed="false" aria-describedby="voiceHint" disabled><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7"><g class="mic"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 10v1a7 7 0 0 0 14 0v-1M12 18v3m-4 0h8"/></g><rect class="stop-icon" x="5" y="5" width="14" height="14" rx="3" fill="currentColor" stroke="none"/></svg><span id="voiceLabel">开始说话</span></button>
+        <p class="hint" id="voiceHint">点击开始，再点结束。说完整句子即可（如「起飞一米二」），录音不会自动发送。</p>
+        <div class="voice-draft" id="voiceDraft" hidden><span>语音预览 · 尚未发送</span><div id="voiceTranscript" role="status" aria-live="polite"></div></div>
+        <label class="field-label" for="command">中文指令</label><input id="command" type="text" maxlength="64" placeholder="例如：起飞一米二" autocomplete="off" spellcheck="false" disabled>
+        <div class="shortcuts" aria-label="快捷填入指令"><span>快捷填入</span><button data-phrase="起飞一米二" disabled>起飞一米二</button><button data-phrase="右转90度" disabled>右转90度</button><button data-phrase="后退三米" disabled>后退三米</button><button data-phrase="降落到七号码" disabled>降落到七号码</button><button data-phrase="跟着我" disabled>跟着我</button></div>
+        <div class="preview"><div><span>指令预览 <small>/ WIRE</small></span><code id="wire">—</code></div><button type="button" id="parse" disabled>解析指令</button></div>
+        <div class="send-row"><p id="message" role="status">正在连接本机服务…</p><button type="button" class="primary" id="send" disabled>确认并发送 <span aria-hidden="true">↗</span></button></div>
+      </section>
+      <aside class="panel link" aria-labelledby="link-title"><div class="panel-head"><div><p class="kicker">02 / TELEMETRY</p><h2 id="link-title">设备状态</h2></div><span id="badge" role="status" class="badge">未连接</span></div>
+        <div class="metrics"><div><span>电池电量</span><strong id="battery">—</strong></div><div><span>相对高度</span><strong id="height">—</strong></div></div>
+        <dl class="details"><div><dt>飞行状态</dt><dd id="flight">—</dd></div><div><dt>设备标识</dt><dd id="deviceId">—</dd></div><div><dt>设备地址</dt><dd id="deviceIp">—</dd></div><div><dt>最近心跳</dt><dd id="lastSeen">—</dd></div></dl>
+        <div class="network"><p class="kicker">NETWORK / 连接指引</p><p>连接 <strong>AeroCopilot</strong> Wi-Fi 后，等待机载端上线。</p><p class="lan">本机局域网地址 <code id="lan">—</code></p><p><a id="pair" target="_blank" rel="noopener noreferrer" hidden>查看本机配对信息 ↗</a></p></div>
+      </aside>
+      <section class="panel history" aria-labelledby="history-title"><div class="panel-head"><div><p class="kicker">03 / JOURNAL</p><h2 id="history-title">指令记录</h2></div><span class="history-note">最新在前</span></div><div class="table-scroll"><table><thead><tr><th scope="col">时间</th><th scope="col">协议指令</th><th scope="col">状态</th></tr></thead><tbody id="rows"><tr><td colspan="3" class="empty">暂无指令记录</td></tr></tbody></table></div><p class="hint receipt">设备已接收不代表飞行动作已完成，请以现场观察为准。</p></section>
+    </div><footer><span>AEROCOPILOT <b>/</b> GROUND STATION</span><span>仅限本机控制 · 不自动执行</span></footer>
+  </main>
+</body>
+</html>

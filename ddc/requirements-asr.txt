@@ -1,0 +1,11 @@
+# Python 3.12；若使用 CUDA，请先在同一虚拟环境安装同版 CUDA torch + torchaudio。
+torch==2.4.1
+torchaudio==2.4.1
+numpy>=1.26.4,<2
+funasr>=1.2.6,<2
+modelscope>=1.17,<2
+fastapi>=0.115,<1
+uvicorn>=0.30,<1
+python-multipart>=0.0.20,<1
+# 本地理解模型要用 4.x：transformers 5 要求 torch>=2.6，与本机的 torch 2.4.1 不兼容。
+transformers==4.46.3
