@@ -14,14 +14,14 @@
 - GROUND_STATION_HOST / --host：client 模式为机载地址（默认 10.42.0.1），
   server 模式为监听地址（默认 0.0.0.0）
 - GROUND_STATION_PORT / --port：TCP 端口（默认 9527）
-- GROUND_STATION_MODE / --mode：client（默认，连机载热点）或 server（mock / 本地自测）
+- GROUND_STATION_MODE / --mode：client（默认，连机载热点）或 server（mock / 本地自测）；
+  --mock 未显式指定 mode 时自动用 server，保证本机闭环有监听端
 """
 
 from __future__ import annotations
 
 import argparse
 import logging
-import math
 import os
 import sys
 import time
@@ -31,7 +31,7 @@ from .asr_http import select_asr
 from .comm import CommLink
 from .mock_onboard import MockOnboard
 from .parser import CommandParser
-from .station import DEFAULT_FOLLOW_TIMEOUT_S, GroundStation
+from .station import GroundStation
 from .voice import TextToSpeech, VoiceManager, build_default_recognizer
 
 DEFAULT_CLIENT_HOST = "10.42.0.1"  # 机载 RDK 热点地址，地面作为 client 主动连接
@@ -41,19 +41,6 @@ DEFAULT_MODE = "client"
 ENV_HOST = "GROUND_STATION_HOST"
 ENV_PORT = "GROUND_STATION_PORT"
 ENV_MODE = "GROUND_STATION_MODE"
-ENV_FOLLOW_TIMEOUT = "GROUND_STATION_FOLLOW_TIMEOUT"
-
-
-def positive_timeout(raw: str) -> float:
-    try:
-        value = float(raw)
-    except ValueError:
-        value = math.nan
-    if not math.isfinite(value) or value <= 0:
-        raise argparse.ArgumentTypeError(
-            f"跟随超时（{ENV_FOLLOW_TIMEOUT}）必须是大于零的有限秒数，收到 {raw!r}"
-        )
-    return value
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -81,19 +68,26 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="client=地面主动连机载热点（默认）；server=地面监听（mock / 自测）；"
         "默认取 %s" % ENV_MODE,
     )
-    parser.add_argument("--mock", action="store_true", help="同时启动假机载端（仅 server 模式）")
+    parser.add_argument(
+        "--mock",
+        action="store_true",
+        help="同时启动假机载端（未显式指定 mode 时自动用 server）",
+    )
     inputs = parser.add_mutually_exclusive_group()
-    parser.add_argument('--mic', action='store_true', help='配合 --asr URL：按回车录制 3 秒麦克风音频')
-    inputs.add_argument("--asr", metavar="URL", help="ASR 服务根地址；默认输入 WAV 路径，可用 --mic 切换为麦克风")
+    parser.add_argument(
+        "--mic",
+        action="store_true",
+        help="配合 --asr URL：按回车录制 3 秒麦克风音频",
+    )
+    inputs.add_argument(
+        "--asr",
+        metavar="URL",
+        help="ASR 服务根地址；默认输入 WAV 路径，可用 --mic 切换为麦克风",
+    )
     inputs.add_argument(
         "--keyboard",
         action="store_true",
         help="用键盘输入模拟语音识别（无 macOS 原生识别时自动降级）",
-    )
-    parser.add_argument(
-        "--follow-timeout", type=positive_timeout, metavar="SECONDS",
-        default=os.environ.get(ENV_FOLLOW_TIMEOUT, DEFAULT_FOLLOW_TIMEOUT_S),
-        help=f"地面跟随超时秒数；未指定时取 {ENV_FOLLOW_TIMEOUT}，默认 {DEFAULT_FOLLOW_TIMEOUT_S:g} 秒",
     )
     parser.add_argument("--scale", type=float, default=0.15, help="mock 任务时长缩放，默认 0.15")
     parser.add_argument("--no-tts", action="store_true", help="关闭 say 播报（只打日志）")
@@ -112,9 +106,16 @@ def resolve_network_config(
 ) -> Tuple[str, int, str]:
     """命令行 > 环境变量 > 默认值。返回值 (host, port, mode)，非法配置抛 ValueError。"""
     env = os.environ if env is None else env
-    mode = (args.mode or env.get(ENV_MODE) or DEFAULT_MODE).strip().lower()
+    env_mode = env.get(ENV_MODE)
+    mode_explicit = args.mode is not None or bool(env_mode)
+    mode = (args.mode or env_mode or DEFAULT_MODE).strip().lower()
     if mode not in ("server", "client"):
         raise ValueError("mode 只能是 server 或 client：%r" % (mode,))
+
+    if getattr(args, "mock", False) and mode == "client" and not mode_explicit:
+        # 本机闭环必须有监听端：未显式指定 mode 时 --mock 自动切 server，
+        # 保持 `python -m ground_station --mock --keyboard` 这类老命令可用。
+        mode = "server"
 
     explicit_host = args.host or env.get(ENV_HOST)
     if explicit_host:
@@ -145,10 +146,10 @@ def wait_for_link(comm: CommLink, timeout: float = 3.0) -> bool:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    parser = build_arg_parser()
-    args = parser.parse_args(argv)
+    arg_parser = build_arg_parser()
+    args = arg_parser.parse_args(argv)
     if args.mic and args.asr is None:
-        parser.error('--mic 必须配合 --asr URL 使用')
+        arg_parser.error("--mic 必须配合 --asr URL 使用")
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
         format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
@@ -165,8 +166,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 2
 
     tts = TextToSpeech(enabled=not args.no_tts)
-    recognizer = (select_asr(args.asr, mic=args.mic) if args.asr is not None
-                  else build_default_recognizer(prefer_keyboard=args.keyboard))
+    recognizer = (
+        select_asr(args.asr, mic=args.mic)
+        if args.asr is not None
+        else build_default_recognizer(prefer_keyboard=args.keyboard)
+    )
     voice = VoiceManager(recognizer, tts)
     command_parser = CommandParser(requireConfirmation=not args.auto_confirm)
 
@@ -190,7 +194,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         command_parser,
         auto_confirm=args.auto_confirm,
         exit_on_eof=args.exit_on_eof,
-        follow_timeout_s=args.follow_timeout,
     )
 
     print("=" * 66)
