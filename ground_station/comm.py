@@ -385,11 +385,20 @@ class CommLink:
             logger.debug("收到无主 ack：task_id=%s seq=%s", message.task_id, message.seq)
             return
         payload = message.payload
-        pending.accepted = bool(payload.get("accepted", False))
-        try:
-            pending.code = int(payload.get("code", -1))
-        except (TypeError, ValueError):
-            pending.code = None
+        accepted = payload.get("accepted")
+        code = payload.get("code")
+        # 契约 §2.2：accepted 必填 bool、code 必填 int；非法 ack 不能当成接单。
+        if not isinstance(accepted, bool) or isinstance(code, bool) or not isinstance(code, int):
+            logger.warning(
+                "非法 ack（accepted=%r, code=%r），丢弃并按超时处理：task_id=%s seq=%s",
+                accepted,
+                code,
+                message.task_id,
+                message.seq,
+            )
+            return
+        pending.accepted = accepted
+        pending.code = code
         pending.reason = str(payload.get("reason") or "")
         pending.event.set()
 

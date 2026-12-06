@@ -1,12 +1,15 @@
 # =====================================================================
 # 文件标注（新增注释块，作者原有 docstring 与逻辑均未改动）
 # 职责：验证协议数据模型与消息信封：参数校验、§4 状态机合法流转、JSON 往返、
-#     NDJSON 半包/粘包拆包、task_id 取值范围、心跳保留 task_id。
+#     NDJSON 半包/粘包拆包、单行 4 KB/非 UTF-8 上限、status 必填字段校验、
+#     task_id 取值范围、心跳保留 task_id、任务超时与 payload 可选字段。
 # 依赖/被调用：由 `python3 -m unittest discover tests` 发现执行；
 #     依赖 ground_station.models、ground_station.comm.LineBuffer。
-# 接口契约：§1 task_id∈[1,2147483647]、§3 参数范围、§4 七态与合法流转、
-#     §6.1 FOLLOW 默认值。
-# 对外接口：无（测试类 TestMissionTaskValidation / TestTaskStateMachine / TestMessageEnvelope）。
+# 接口契约：§1 task_id∈[1,2147483647]、§2.3 status 必填、§3 参数范围、
+#     §4 七态与合法流转、§5 执行超时、§6.1 FOLLOW 默认值。
+# 对外接口：无（测试类 TestMissionTaskValidation / TestTaskStateMachine /
+#     TestMessageEnvelope / TestEnvelopeLimits / TestLineBufferLimits /
+#     TestStatusValidation / TestMissionTaskPayloadAndTimeout）。
 # =====================================================================
 """数据模型与信封测试：参数校验、JSON 往返、NDJSON 拆包。"""
 
@@ -15,6 +18,7 @@ import unittest
 
 from ground_station.comm import LineBuffer
 from ground_station.models import (
+    MAX_LINE_BYTES,
     TASK_ID_MAX,
     TASK_ID_MIN,
     HEARTBEAT_TASK_ID,
@@ -26,6 +30,7 @@ from ground_station.models import (
     TaskState,
     TaskType,
     UnsupportedTaskType,
+    validate_status,
 )
 
 
@@ -63,36 +68,6 @@ class TestMissionTaskValidation(unittest.TestCase):
             MissionTask.from_payload(1001, {"task_type": "HOVER", "params": {}})
         with self.assertRaises(InvalidParams):
             MissionTask.from_payload(1002, {"task_type": "TAKEOFF", "params": {"height_m": 9}})
-
-    def test_forward_bounds(self):
-        # distance_m 有符号：正=前进、负=后退，|distance_m| ∈ [0.1, 5.0]
-        self.assertTrue(make_task(TaskType.FORWARD, {"distance_m": 3.0}).isValid())
-        self.assertTrue(make_task(TaskType.FORWARD, {"distance_m": -3.0}).isValid())
-        self.assertTrue(make_task(TaskType.FORWARD, {"distance_m": 0.1}).isValid())
-        self.assertFalse(make_task(TaskType.FORWARD, {"distance_m": 0.05}).isValid())
-        self.assertFalse(make_task(TaskType.FORWARD, {"distance_m": -0.05}).isValid())
-        self.assertFalse(make_task(TaskType.FORWARD, {"distance_m": 0.0}).isValid())
-        self.assertFalse(make_task(TaskType.FORWARD, {"distance_m": 6.0}).isValid())
-        self.assertFalse(make_task(TaskType.FORWARD, {"distance_m": -6.0}).isValid())
-
-    def test_stop_validation(self):
-        stop = make_task(TaskType.STOP, {"target_task_id": 1004}, task_id=1005)
-        self.assertTrue(stop.isValid())
-        # 自引用拒绝
-        self.assertFalse(make_task(TaskType.STOP, {"target_task_id": 1005}, task_id=1005).isValid())
-        # 非整数拒绝
-        self.assertFalse(make_task(TaskType.STOP, {"target_task_id": 1004.5}).isValid())
-        # 越界拒绝
-        self.assertFalse(make_task(TaskType.STOP, {"target_task_id": 0}).isValid())
-
-    def test_forward_and_stop_from_payload(self):
-        forward = MissionTask.from_payload(1001, {"task_type": "FORWARD", "params": {"distance_m": -3.5}})
-        self.assertEqual(forward.task_type, TaskType.FORWARD)
-        self.assertAlmostEqual(forward.params["distance_m"], -3.5)
-
-        stop = MissionTask.from_payload(1002, {"task_type": "STOP", "params": {"target_task_id": 1001}})
-        self.assertEqual(stop.task_type, TaskType.STOP)
-        self.assertAlmostEqual(stop.params["target_task_id"], 1001.0)
 
 
 class TestTaskStateMachine(unittest.TestCase):
@@ -184,6 +159,176 @@ class TestMessageEnvelope(unittest.TestCase):
 
         # 单行 JSON 不允许换行美化
         self.assertEqual(json.loads(first.decode("utf-8"))["protocol_version"], "1.0")
+
+
+class TestEnvelopeLimits(unittest.TestCase):
+    """契约 §1：单行 ≤ 4 KB；缺字段/类型错误/非 UTF-8 一律 ProtocolError。"""
+
+    def test_encode_rejects_overlong_line(self):
+        message = Message.build("status", 1001, 1, {"detail": "x" * MAX_LINE_BYTES})
+        with self.assertRaises(ProtocolError):
+            message.encode()
+
+    def test_decode_rejects_overlong_line(self):
+        with self.assertRaises(ProtocolError):
+            Message.decode(b"x" * (MAX_LINE_BYTES + 1))
+
+    def test_decode_rejects_non_utf8_and_empty(self):
+        with self.assertRaises(ProtocolError):
+            Message.decode(b"\xff\xfe\x00\n")
+        with self.assertRaises(ProtocolError):
+            Message.decode(b"   ")
+
+    def test_decode_rejects_missing_or_invalid_fields(self):
+        valid = {
+            "protocol_version": "1.0",
+            "msg_type": "status",
+            "task_id": 1,
+            "seq": 1,
+            "ts": 1,
+            "payload": {},
+        }
+        for key in valid:
+            broken = dict(valid)
+            broken.pop(key)
+            with self.assertRaises(ProtocolError, msg="missing %s" % key):
+                Message.decode(json.dumps(broken))
+
+        for key, bad in (
+            ("task_id", 0),
+            ("task_id", TASK_ID_MAX + 1),
+            ("seq", -1),
+            ("payload", []),
+            ("ts", "now"),
+            ("msg_type", ""),
+        ):
+            broken = dict(valid)
+            broken[key] = bad
+            with self.assertRaises(ProtocolError, msg="%s=%r" % (key, bad)):
+                Message.decode(json.dumps(broken))
+
+
+class TestLineBufferLimits(unittest.TestCase):
+    def test_unterminated_overlong_line_is_discarded(self):
+        buffer = LineBuffer(max_line=16)
+        self.assertEqual(buffer.feed(b"x" * 17), [])
+        # 超长缓冲被清空后，后续完整行仍能解析，不会被旧数据污染
+        self.assertEqual(buffer.feed(b'{"a":1}\n'), [b'{"a":1}'])
+
+    def test_crlf_and_empty_lines_are_ignored(self):
+        buffer = LineBuffer()
+        self.assertEqual(buffer.feed(b"\r\n\r\n"), [])
+        self.assertEqual(buffer.feed(b'{"a":1}\r\n'), [b'{"a":1}'])
+
+
+class TestStatusValidation(unittest.TestCase):
+    """契约 §2.3：status 必填字段校验；非法整条丢弃。"""
+
+    @staticmethod
+    def _payload(**overrides):
+        payload = {
+            "state": 2,
+            "pose": {
+                "x": 0.0,
+                "y": 0.0,
+                "z": 1.2,
+                "timestamp": 1,
+                "distance": -1.0,
+                "yaw_error": 0.0,
+            },
+            "battery": 86.5,
+            "error_code": 0,
+        }
+        payload.update(overrides)
+        return payload
+
+    def test_accepts_valid_status_and_boundaries(self):
+        self.assertTrue(validate_status(self._payload()))
+        self.assertTrue(validate_status(self._payload(battery=0)))
+        self.assertTrue(validate_status(self._payload(battery=100)))
+
+    def test_rejects_bad_state(self):
+        for bad in (-1, 7, "2", True, None):
+            self.assertFalse(validate_status(self._payload(state=bad)), bad)
+
+    def test_rejects_bad_pose(self):
+        self.assertFalse(validate_status(self._payload(pose=None)))
+        base_pose = self._payload()["pose"]
+        for field in ("x", "y", "z", "timestamp", "distance", "yaw_error"):
+            missing = dict(base_pose)
+            missing.pop(field)
+            self.assertFalse(validate_status(self._payload(pose=missing)), "missing %s" % field)
+
+            wrong_type = dict(base_pose)
+            wrong_type[field] = "1"
+            self.assertFalse(validate_status(self._payload(pose=wrong_type)), "str %s" % field)
+
+        bool_value = dict(base_pose)
+        bool_value["x"] = True
+        self.assertFalse(validate_status(self._payload(pose=bool_value)))
+
+    def test_rejects_bad_battery_and_error_code(self):
+        for bad in (-0.1, 100.1, True, "86", None):
+            self.assertFalse(validate_status(self._payload(battery=bad)), repr(bad))
+        for bad in (0.5, "0", True, None):
+            self.assertFalse(validate_status(self._payload(error_code=bad)), repr(bad))
+
+
+class TestMissionTaskPayloadAndTimeout(unittest.TestCase):
+    def test_validate_missing_required_and_non_numeric(self):
+        ok, reason = MissionTask(1001, TaskType.TAKEOFF, {}).validate()
+        self.assertFalse(ok)
+        self.assertIn("missing", reason)
+
+        ok, reason = MissionTask(1001, TaskType.TAKEOFF, {"height_m": "1.2"}).validate()
+        self.assertFalse(ok)
+        self.assertIn("number", reason)
+
+        ok, _ = MissionTask(1001, TaskType.TAKEOFF, {"height_m": True}).validate()
+        self.assertFalse(ok)
+
+    def test_land_marker_must_be_integer(self):
+        ok, reason = MissionTask(1001, TaskType.LAND, {"marker_id": 7.5}).validate()
+        self.assertFalse(ok)
+        self.assertIn("integer", reason)
+        self.assertTrue(MissionTask(1001, TaskType.LAND, {"marker_id": 7.0}).isValid())
+
+        # from_payload 走 with_defaults：非整数 marker 先四舍五入再校验
+        task = MissionTask.from_payload(
+            1001, {"task_type": "LAND", "params": {"marker_id": 7.4}}
+        )
+        self.assertAlmostEqual(task.params["marker_id"], 7.0)
+
+    def test_effective_timeout_uses_contract_defaults(self):
+        self.assertAlmostEqual(
+            make_task(TaskType.TAKEOFF, {"height_m": 1.2}).effective_timeout(), 30.0
+        )
+        self.assertAlmostEqual(
+            make_task(TaskType.LAND, {"marker_id": 7}).effective_timeout(), 90.0
+        )
+        self.assertEqual(make_task(TaskType.FOLLOW, {}).effective_timeout(), 0.0)
+
+        explicit = MissionTask(1001, TaskType.TURN, {"angle_deg": 90}, timeout_s=2.5)
+        self.assertAlmostEqual(explicit.effective_timeout(), 2.5)
+
+    def test_to_payload_contains_optional_fields(self):
+        task = MissionTask(
+            1001,
+            TaskType.TAKEOFF,
+            {"height_m": 1.2},
+            source_text="起飞一米二",
+            timeout_s=5.0,
+            confirmed=True,
+        )
+        payload = task.to_payload()
+        self.assertEqual(payload["source_text"], "起飞一米二")
+        self.assertAlmostEqual(payload["timeout_s"], 5.0)
+        self.assertTrue(payload["confirmed"])
+
+        minimal = MissionTask(1001, TaskType.TURN, {"angle_deg": 90}).to_payload()
+        self.assertNotIn("source_text", minimal)
+        self.assertNotIn("timeout_s", minimal)
+        self.assertNotIn("confirmed", minimal)
 
 
 if __name__ == "__main__":

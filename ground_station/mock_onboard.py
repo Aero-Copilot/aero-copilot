@@ -50,7 +50,6 @@ class MockOnboard:
         TaskType.TAKEOFF: 8.0,
         TaskType.TURN: 6.0,
         TaskType.BACK: 6.0,
-        TaskType.FORWARD: 6.0,
         TaskType.LAND: 70.0,  # 10 + 20 + 30 + 10（契约 §6.2）
         TaskType.FOLLOW: 12.0,
     }
@@ -81,8 +80,6 @@ class MockOnboard:
         self._seq_lock = threading.Lock()
         self._task: Optional[MissionTask] = None
         self._task_lock = threading.Lock()
-        self._abort_event: Optional[threading.Event] = None
-        self._abort_lock = threading.Lock()
         self._seen_acks: Dict[Tuple[int, int], bytes] = {}
         self._battery = 86.5
         self._x = 0.0
@@ -173,6 +170,14 @@ class MockOnboard:
                 except ProtocolError as exc:
                     logger.warning("机载丢弃非法消息：%s", exc)
                     continue
+                if message.protocol_version.split(".")[0] != PROTOCOL_VERSION.split(".")[0]:
+                    # 契约 §7：主版本不一致拒绝连接；退出读循环后由 _connect_loop 关闭并重连。
+                    logger.error(
+                        "协议主版本不匹配：收到 %s，本地 %s，断开连接",
+                        message.protocol_version,
+                        PROTOCOL_VERSION,
+                    )
+                    return
                 self._handle_message(message)
 
     def _handle_message(self, message: Message) -> None:
@@ -208,21 +213,6 @@ class MockOnboard:
             self._send_raw(cached)
             return
 
-        task, code, reason = self.validateTask(message)
-        if code != 0 or task is None:
-            payload = {"accepted": False, "code": code}
-            if reason:
-                payload["reason"] = reason
-            ack = Message.build(MsgType.ACK, message.task_id, message.seq, payload).encode()
-            self._seen_acks[key] = ack
-            self._send_raw(ack)
-            logger.warning("拒绝 task_id=%s：code=%s %s", message.task_id, code, reason)
-            return
-
-        if task.task_type is TaskType.STOP:
-            self._handle_stop_task(message, task, key)
-            return
-
         with self._task_lock:
             busy = self._task is not None
         if busy:
@@ -237,13 +227,20 @@ class MockOnboard:
             logger.warning("正忙，拒绝 task_id=%s", message.task_id)
             return
 
-        ack = Message.build(
-            MsgType.ACK, message.task_id, message.seq, {"accepted": True, "code": 0}
-        ).encode()
+        task, code, reason = self.validateTask(message)
+        accepted = code == 0
+        payload = {"accepted": accepted, "code": code}
+        if reason:
+            payload["reason"] = reason
+        ack = Message.build(MsgType.ACK, message.task_id, message.seq, payload).encode()
         self._seen_acks[key] = ack
         if len(self._seen_acks) > 200:
             self._seen_acks.pop(next(iter(self._seen_acks)))
         self._send_raw(ack)
+
+        if not accepted or task is None:
+            logger.warning("拒绝 task_id=%s：code=%s %s", message.task_id, code, reason)
+            return
 
         logger.info(
             "接单 task_id=%s type=%s params=%s",
@@ -257,46 +254,15 @@ class MockOnboard:
         thread.start()
         self._threads.append(thread)
 
-    def _handle_stop_task(self, message: Message, task: MissionTask, key) -> None:
-        """STOP 允许在「忙」时抢占目标；以 STOP 自身 status.state=3 作为停止确认。"""
-        target = int(task.params["target_task_id"])
-        with self._task_lock:
-            active = self._task
-        ok = active is not None and getattr(active, "task_id", None) == target
-        payload = {"accepted": ok, "code": 0 if ok else int(AckCode.BAD_PARAMS)}
-        if not ok:
-            payload["reason"] = "target task not active or mismatched"
-        ack = Message.build(MsgType.ACK, message.task_id, message.seq, payload).encode()
-        self._seen_acks[key] = ack
-        self._send_raw(ack)
-        if not ok:
-            logger.warning("STOP 拒绝：target_task_id=%s 不存在或不匹配", target)
-            return
-
-        with self._abort_lock:
-            abort = self._abort_event
-        if abort is not None:
-            abort.set()
-        logger.info("STOP 停止 task_id=%s", target)
-        self._send_status(task, TaskState.ACCEPTED)
-        time.sleep(0.02)
-        self._send_status(task, TaskState.RUNNING)
-        time.sleep(0.05)
-        self._send_status(task, TaskState.SUCCEEDED)
-        logger.info("STOP 确认：task_id=%s 已停止", target)
-
     # ---------- 执行模拟 ----------
 
     def _execute(self, task: MissionTask) -> None:
-        abort = threading.Event()
-        with self._abort_lock:
-            self._abort_event = abort
         try:
             duration = max(0.4, self.DURATIONS[task.task_type] * self.time_scale)
             self._send_status(task, TaskState.ACCEPTED)
             start = time.monotonic()
             last_emit = 0.0
-            while not self._stop.is_set() and not abort.is_set():
+            while not self._stop.is_set():
                 elapsed = time.monotonic() - start
                 if elapsed >= duration:
                     break
@@ -308,8 +274,8 @@ class MockOnboard:
                     self._send_status(task, TaskState.RUNNING, phase=phase)
                 self._stop.wait(0.02)
 
-            if self._stop.is_set() or abort.is_set():
-                return  # 被 STOP / 整体停止：不发终态，由 STOP 任务负责确认
+            if self._stop.is_set():
+                return
 
             if task.task_type is TaskType.FOLLOW and self.follow_lost:
                 logger.warning("FOLLOW 目标丢失 → state=4 / 5101")
@@ -324,9 +290,6 @@ class MockOnboard:
                 self._send_status(task, TaskState.SUCCEEDED)
                 logger.info("task_id=%s 执行完成", task.task_id)
         finally:
-            with self._abort_lock:
-                if self._abort_event is abort:
-                    self._abort_event = None
             with self._task_lock:
                 self._task = None
 
@@ -337,9 +300,6 @@ class MockOnboard:
             self._yaw_error = 0.0
         elif task.task_type is TaskType.BACK:
             self._x = -float(task.params["distance_m"]) * progress
-        elif task.task_type is TaskType.FORWARD:
-            # 有符号位移：正=前进(+x)、负=后退(-x)
-            self._x = float(task.params["distance_m"]) * progress
         elif task.task_type is TaskType.TURN:
             # 相对当前机头转向，绝对位姿不变
             self._yaw_error = 0.0

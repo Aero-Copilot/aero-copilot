@@ -1,6 +1,6 @@
 # =====================================================================
 # 文件标注（新增注释块，作者原有 docstring 与逻辑均未改动）
-# 职责：验证中文数字转换、指令关键词/方向符号/默认参数/模糊匹配与二次确认。
+# 职责：验证中文数字转换、指令关键词/方向符号/默认参数、否定/取消语境拒发与二次确认。
 # 依赖/被调用：由 `python3 -m unittest discover tests` 发现执行；
 #     依赖 ground_station.parser.CommandParser、cn_to_number、ground_station.models.TaskType。
 # 接口契约：§3 参数键名与范围、§6.1 FOLLOW 默认参数、§9-Q1（地面侧解析语音文本）。
@@ -44,28 +44,10 @@ class TestCommandParser(unittest.TestCase):
         self.assertAlmostEqual(left.params["angle_deg"], -45.0)
 
     def test_back_distance(self):
-        # 后退统一映射到 FORWARD，distance_m 为负
         task = self.parser.parse("后退三点五米", 1004).task
         self.assertIsNotNone(task)
-        self.assertEqual(task.task_type, TaskType.FORWARD)
-        self.assertAlmostEqual(task.params["distance_m"], -3.5)
-
-    def test_forward_distance_sign_and_phrasings(self):
-        forward = self.parser.parse("前进三米", 1020).task
-        self.assertEqual(forward.task_type, TaskType.FORWARD)
-        self.assertAlmostEqual(forward.params["distance_m"], 3.0)
-
-        arabic = self.parser.parse("前进3米", 1021).task
-        self.assertAlmostEqual(arabic.params["distance_m"], 3.0)
-
-        colloquial = self.parser.parse("前进三米五", 1022).task
-        self.assertAlmostEqual(colloquial.params["distance_m"], 3.5)
-
-        backward = self.parser.parse("向后退三米", 1023).task
-        self.assertAlmostEqual(backward.params["distance_m"], -3.0)
-
-        backward2 = self.parser.parse("往后退三米", 1024).task
-        self.assertAlmostEqual(backward2.params["distance_m"], -3.0)
+        self.assertEqual(task.task_type, TaskType.BACK)
+        self.assertAlmostEqual(task.params["distance_m"], 3.5)
 
     def test_land_marker_and_default_speed(self):
         task = self.parser.parse("降落到七号码", 1005).task
@@ -73,19 +55,6 @@ class TestCommandParser(unittest.TestCase):
         self.assertEqual(task.task_type, TaskType.LAND)
         self.assertAlmostEqual(task.params["marker_id"], 7.0)
         self.assertAlmostEqual(task.params["max_descent_mps"], 0.3)
-
-    def test_follow_exit_phrases(self):
-        from ground_station.parser import is_follow_exit
-        for text in ("退出跟随", "停止跟随", "取消跟随", "结束跟随", "退出跟随！",
-                     "停止 跟随", "结束，跟随吧！", "别跟了，跟随"):
-            with self.subTest(text=text):
-                self.assertTrue(is_follow_exit(text))
-
-    def test_follow_exit_requires_whole_command_and_object(self):
-        from ground_station.parser import is_follow_exit
-        for text in ("跟随", "停止", "不要退出跟随", "停止跟随之后起飞", "停只跟随"):
-            with self.subTest(text=text):
-                self.assertFalse(is_follow_exit(text))
 
     def test_follow_defaults(self):
         task = self.parser.parse("跟着我", 1006).task
@@ -119,8 +88,7 @@ class TestCommandParser(unittest.TestCase):
     def test_centimeter_unit(self):
         back = self.parser.parse("后退三十公分", 1012).task
         self.assertIsNotNone(back)
-        self.assertEqual(back.task_type, TaskType.FORWARD)
-        self.assertAlmostEqual(back.params["distance_m"], -0.3)
+        self.assertAlmostEqual(back.params["distance_m"], 0.3)
 
         takeoff = self.parser.parse("起飞一百二十厘米", 1013).task
         self.assertIsNotNone(takeoff)
@@ -129,6 +97,8 @@ class TestCommandParser(unittest.TestCase):
     def test_movement_commands_recognized_but_not_dispatched(self):
         # 功能设计有这些指令，但协议 §3 未定义 TaskType：应明确提示而不是误判/乱下发。
         cases = {
+            "前进 3.5 米": "前进",
+            "前进3.5米": "前进",
             "左移两米": "左移",
             "右移 1 米": "右移",
             "上升一米": "上升",
@@ -144,26 +114,50 @@ class TestCommandParser(unittest.TestCase):
                 self.assertIn(label, result.error)
                 self.assertIn("未定义", result.error)
 
-    def test_forward_with_distance(self):
-        # 「前进 3.5 米」现在应解析为 FORWARD，distance_m=3.5
+    def test_forward_with_distance_reports_parsed_distance(self):
+        # 「前进 3.5 米」不能再被当成起飞；要识别为位移指令并报出距离。
         result = self.parser.parse("前进 3.5 米", 1015)
-        self.assertTrue(result.ok, result.error)
-        self.assertEqual(result.task.task_type, TaskType.FORWARD)
-        self.assertAlmostEqual(result.task.params["distance_m"], 3.5)
-
-    def test_stop_command_keywords(self):
-        from ground_station.parser import is_stop_command
-        for text in ("停止", "停下", "停住", "急停", "紧急停止", "停止！"):
-            with self.subTest(text=text):
-                self.assertTrue(is_stop_command(text))
-        for text in ("停止跟随", "停止三米", "不要停止"):
-            with self.subTest(text=text):
-                self.assertFalse(is_stop_command(text))
+        self.assertFalse(result.ok)
+        self.assertIn("前进", result.error)
+        self.assertIn("3.50 米", result.error)
 
     def test_autoland_is_not_marker_landing(self):
         result = self.parser.parse("自动降落七号码", 1016)
         self.assertFalse(result.ok)
         self.assertIn("自动降落", result.error)
+
+    def test_negated_commands_are_not_dispatched(self):
+        # 句子含否定/取消语境时，不能因为包含任务关键词就下发，尤其是无需二次确认的 TURN/BACK。
+        cases = [
+            "不要后退三米",
+            "别起飞一米二",
+            "不要跟着我",
+            "不要转向90度",
+            "停止跟随",
+            "不要降落七号码",
+            "取消降落七号码",
+            "请勿后退三米",
+        ]
+        for text in cases:
+            with self.subTest(text=text):
+                result = self.parser.parse(text, 1017)
+                self.assertFalse(result.ok, text)
+                self.assertIsNone(result.task, text)
+                self.assertIn("否定", result.error, text)
+                self.assertIn("未下发", result.error, text)
+
+    def test_standalone_cancel_still_reports_undefined_task_type(self):
+        # 单独「取消」是协议未定义的 CANCEL 指令，保留原有提示，不被否定守卫改成通用错误。
+        result = self.parser.parse("取消", 1018)
+        self.assertFalse(result.ok)
+        self.assertIn("取消", result.error)
+        self.assertIn("未定义", result.error)
+
+    def test_single_char_negation_requires_proximity(self):
+        # 「特别提示」里的「别」不是否定词，不能阻断正常指令。
+        result = self.parser.parse("特别提示起飞一米二", 1019)
+        self.assertTrue(result.ok, result.error)
+        self.assertAlmostEqual(result.task.params["height_m"], 1.2)
 
     def test_confirmation_callback(self):
         task = self.parser.parse("起飞一米二", 1009).task

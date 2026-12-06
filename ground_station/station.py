@@ -43,22 +43,18 @@ from .models import (
     TaskType,
     validate_status,
 )
-from .parser import CommandParser, is_follow_exit, is_stop_command
+from .parser import CommandParser
 from .text_clean import clean_sensevoice
 from .voice import VoiceManager
 
 logger = logging.getLogger("ground.station")
 
-DEFAULT_FOLLOW_TIMEOUT_S = 15.0
-
 _TASK_LABELS = {
     TaskType.TAKEOFF: "起飞",
     TaskType.TURN: "转向",
     TaskType.BACK: "后退",
-    TaskType.FORWARD: "移动",
     TaskType.LAND: "降落",
     TaskType.FOLLOW: "跟随",
-    TaskType.STOP: "停止",
 }
 
 _ERROR_LABELS = {
@@ -82,7 +78,7 @@ class GroundStation:
         auto_confirm: bool = False,
         exit_on_eof: bool = False,
         status_interval: float = 0.2,
-        follow_timeout_s: float = DEFAULT_FOLLOW_TIMEOUT_S,
+        follow_timeout_s: float = 60.0,
     ) -> None:
         self.comm = comm
         self.voice = voice
@@ -135,31 +131,26 @@ class GroundStation:
             return
         logger.info("识别文本：%s", raw)  # 日志保留原始识别串（含标记）
 
-        clean = clean_sensevoice(raw)  # 界面/解析/播报用干净文本
-        if not clean:
+        text = clean_sensevoice(raw)  # 界面/解析/播报用干净文本
+        if not text:
             self.voice.speak("没听懂，请再说一次")
             logger.warning("清洗后为空，忽略该识别结果")
             return
 
-        if is_follow_exit(clean):
-            if not self.exitFollow():
-                self.voice.speak("当前没有可退出的跟随任务")
-            return
-
-        if is_stop_command(clean):
-            current = self.current_task
-            if current is not None and current.task_type is not TaskType.STOP:
-                self.requestStop(current.task_id, source_text=raw)
-            else:
-                self.voice.speak("当前没有可停止的任务")
-            return
-
         if self.current_task is not None:
+            if text == "退出跟随" and self.exitFollow():
+                return
             self.voice.speak("当前任务尚未结束")
             logger.warning("拒绝新指令：任务 %s 仍在执行", self.current_task.task_id)
             return
 
-        result = self.parser.parse(clean, self.nextTaskId())
+        if text == "退出跟随":
+            # 「退出跟随」含关键词「跟随」；空闲时若不拦下，会被解析成新的 FOLLOW 任务下发。
+            self.voice.speak("当前没有跟随任务")
+            logger.info("忽略「退出跟随」：当前没有跟随任务")
+            return
+
+        result = self.parser.parse(text, self.nextTaskId())
         if not result.ok:
             self.voice.speak("没听懂，请再说一次")
             logger.warning("解析失败：%s", result.error)
@@ -214,9 +205,6 @@ class GroundStation:
             self._set_state(GroundState.LANDING)
         elif task.task_type is TaskType.FOLLOW:
             self._set_state(GroundState.FOLLOWING)
-        elif task.task_type is TaskType.STOP:
-            # 停止请求本身不改变飞行展示态；等待机载以 STOP 自身终态确认
-            self._set_state(GroundState.IDLE)
         else:
             self._set_state(GroundState.FLYING)
         timeout = task.effective_timeout()
@@ -228,39 +216,20 @@ class GroundStation:
         logger.info("task %s 已接单（seq=%s）", task.task_id, dispatch.seq)
 
     def exitFollow(self) -> bool:
-        """退出地面跟随任务并下发 STOP，等机载明确停止确认。"""
+        """仅退出地面跟随任务；不把本地取消当作机载停止确认。"""
         task = self.current_task
         if (task is None or task.task_type is not TaskType.FOLLOW
                 or not TaskState.can_transition(task.state, TaskState.CANCELED)):
             return False
-        target_id = task.task_id
-        self.voice.speak("地面已退出跟随，正在请求机载停止")
-        self.requestStop(target_id, source_text="退出跟随")
+        task.state = TaskState.CANCELED
+        self._finish_task(task)
+        self._set_state(GroundState.IDLE)
+        self._request_canceled(task.task_id)
+        self.voice.speak("地面已退出跟随，机载停止未确认")
         return True
 
-    def requestStop(self, target_task_id: int, source_text: str = "停止") -> None:
-        """下发 STOP 任务，以机载对 STOP 自身的 status.state=3（error_code=0）作为停止确认。
-
-        ACK 只表示「收到停止请求」，不作为停止确认；拒绝/超时/断链均视为未确认。
-        """
-        task = self.current_task
-        if task is not None and task.task_id == target_task_id and task.task_type is not TaskType.STOP:
-            # 被停止的原任务在地面侧记为 CANCELED（终态不可回退）
-            if TaskState.can_transition(task.state, TaskState.CANCELED):
-                task.state = TaskState.CANCELED
-            self._finish_task(task)
-            self._set_state(GroundState.IDLE)
-        stop = MissionTask(
-            task_id=self.nextTaskId(),
-            task_type=TaskType.STOP,
-            params={"target_task_id": float(target_task_id)},
-            source_text=source_text,
-        ).with_defaults()
-        self.submitTask(stop)
-
     def _request_canceled(self, task_id: int) -> None:
-        # TODO(契约缺口)：FOLLOW 15 s 超时仍不发 STOP（目标已本地置 TIMEOUT）；
-        # 若需超时也主动停桨，应由契约负责人决定是否复用 STOP 流程。
+        # TODO(契约缺口)：CANCELED 消息格式确认后接入发送；当前绝不发包。
         logger.warning("task %s 未发送 CANCELED：机载停止未确认", task_id)
 
     def processStatus(self, message: Message) -> None:
@@ -320,19 +289,11 @@ class GroundStation:
                 self._set_state(GroundState.LANDING)
             elif task.task_type is TaskType.FOLLOW:
                 self._set_state(GroundState.FOLLOWING)
-            elif task.task_type is TaskType.STOP:
-                pass  # 停止请求执行中，展示态保持 IDLE，等终态确认
             else:
                 self._set_state(GroundState.FLYING)
             return
 
         if task_state is TaskState.SUCCEEDED:
-            if task.task_type is TaskType.STOP:
-                # 机载以 STOP 自身终态 3 作为「已停止」的明确确认
-                self._finish_task(task)
-                self._set_state(GroundState.IDLE)
-                self.voice.speak("机载已停止")
-                return
             label = _TASK_LABELS.get(task.task_type, task.task_type.value)
             self._finish_task(task)
             if task.task_type is TaskType.LAND:
@@ -351,10 +312,7 @@ class GroundStation:
             logger.warning("task %s 失败：error_code=%s %s", task.task_id, code, detail)
             self._finish_task(task)
             self._set_state(GroundState.IDLE)
-            if task.task_type is TaskType.STOP:
-                self.voice.speak("机载停止未确认，错误码 %s" % code)
-            else:
-                self.voice.speak("%s，错误码 %s" % (label, code))
+            self.voice.speak("%s，错误码 %s" % (label, code))
             return
 
     def runEventLoop(self) -> None:
@@ -424,8 +382,9 @@ class GroundStation:
         # TODO(契约缺口): §4 定义了 CANCELED(6) / §5 提到「机载收到 CANCELED 后 stop() 悬停」，
         # 但没有定义 CANCELED 的消息体与 msg_type；此处暂不发送、不自造格式（待 §9-Q3 决策）。
         if self.current_task is not None:
-            self.current_task.state = TaskState.TIMEOUT
-            self.current_task = None
+            task = self.current_task
+            task.state = TaskState.TIMEOUT
+            self._finish_task(task)  # 记入 last_task，避免断链任务从记录里消失
         self._deadline = None
         self._set_state(GroundState.IDLE)
         self.voice.speak("链路断开")
@@ -443,11 +402,8 @@ class GroundStation:
             logger.warning("task %s 执行超时（地面判定 state=5）", task.task_id)
             self._finish_task(task)
             self._set_state(GroundState.IDLE)
-            if task.task_type is TaskType.STOP:
-                self.voice.speak("机载停止未确认")
-            else:
-                self._request_canceled(task.task_id)
-                self.voice.speak("执行超时，机载停止未确认")
+            self._request_canceled(task.task_id)
+            self.voice.speak("执行超时，机载停止未确认")
 
     def _finish_task(self, task: MissionTask) -> None:
         self.last_task = task

@@ -64,10 +64,8 @@ class TaskType(str, Enum):
     TAKEOFF = "TAKEOFF"
     TURN = "TURN"
     BACK = "BACK"
-    FORWARD = "FORWARD"  # 位移：distance_m 正=前进、负=后退（契约 §3）
     LAND = "LAND"
     FOLLOW = "FOLLOW"  # 契约 §6.1 建议新增
-    STOP = "STOP"  # 停止：target_task_id 指定要停止的任务，机载须回终态确认（契约 §3/§5）
 
 
 class TaskState(IntEnum):
@@ -182,11 +180,6 @@ TASK_PARAMS: Dict[TaskType, Dict[str, ParamSpec]] = {
     TaskType.BACK: {
         "distance_m": ParamSpec(True, 0.2, 5.0),
     },
-    TaskType.FORWARD: {
-        # 有符号位移：正=前进、负=后退；|distance_m| 建议 0.1–5.0，超限拒绝（不截断）。
-        # ParamSpec 只约束上下界 [-5,5]，绝对值下限 0.1 在 MissionTask.validate 里单点校验。
-        "distance_m": ParamSpec(True, -5.0, 5.0),
-    },
     TaskType.LAND: {
         "marker_id": ParamSpec(True, 1.0, 99.0),
         "max_descent_mps": ParamSpec(False, 0.1, 1.0, 0.3),
@@ -199,10 +192,6 @@ TASK_PARAMS: Dict[TaskType, Dict[str, ParamSpec]] = {
         "height_m": ParamSpec(False, 0.5, 2.0, 1.0),
         "lost_timeout_s": ParamSpec(False, 1.0, 10.0, 3.0),
     },
-    TaskType.STOP: {
-        # 目标任务 id：整数值 ∈ [1, 2147483647]，且不得等于 STOP 自身的 task_id。
-        "target_task_id": ParamSpec(True, 1.0, 2147483647.0),
-    },
 }
 
 # 契约 §5：执行超时。FOLLOW 持续执行，无固定超时（0 表示不设）。
@@ -210,10 +199,8 @@ DEFAULT_TIMEOUT_S: Dict[TaskType, float] = {
     TaskType.TAKEOFF: 30.0,
     TaskType.TURN: 15.0,
     TaskType.BACK: 30.0,
-    TaskType.FORWARD: 30.0,
     TaskType.LAND: 90.0,
     TaskType.FOLLOW: 0.0,
-    TaskType.STOP: 3.0,  # 等机载停止确认的窗口；超时即「机载停止未确认」
 }
 
 
@@ -326,19 +313,6 @@ class MissionTask:
             marker = float(params["marker_id"])
             if abs(marker - round(marker)) > 1e-6:
                 return False, "params.marker_id must be integer"
-
-        if self.task_type is TaskType.FORWARD and "distance_m" in params:
-            # 有符号位移：正=前进、负=后退；绝对值不得小于 0.1（超限拒绝，不静默截断）。
-            distance = float(params["distance_m"])
-            if abs(distance) < 0.1:
-                return False, "params.distance_m |%g| < 0.1" % distance
-
-        if self.task_type is TaskType.STOP and "target_task_id" in params:
-            target = float(params["target_task_id"])
-            if abs(target - round(target)) > 1e-6:
-                return False, "params.target_task_id must be integer"
-            if int(target) == self.task_id:
-                return False, "params.target_task_id must not equal STOP task_id"
         return True, ""
 
     def isValid(self) -> bool:

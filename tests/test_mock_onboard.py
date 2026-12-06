@@ -1,7 +1,7 @@
 # =====================================================================
 # 文件标注（新增注释块，作者原有 docstring 与逻辑均未改动）
-# 职责：验证假机载端：非法参数 4002、未知类型 4001、FOLLOW 默认填充、
-#     重复任务只补 ack、正忙 4003、心跳保留 task_id。
+# 职责：验证假机载端：非法参数/缺必填 4002、未知类型 4001、FOLLOW 默认填充、
+#     重复任务只补 ack、正忙 4003、心跳保留 task_id、主版本拒绝/次版本放行。
 # 依赖/被调用：由 `python3 -m unittest discover tests` 发现执行；
 #     依赖 ground_station.mock_onboard.MockOnboard、ground_station.models。
 # 接口契约：§2.2 ack 码、§3 参数校验、§5 去重只补 ack、§6.1 FOLLOW。
@@ -24,6 +24,17 @@ def task_message(task_id=1001, seq=1, task_type="TAKEOFF", params=None):
     )
 
 
+class _FakeSocket:
+    """一次 recv 返回预置字节，随后 EOF；供 _read_loop 单元测试。"""
+
+    def __init__(self, payload):
+        self.payload = payload
+
+    def recv(self, size):
+        data, self.payload = self.payload, b""
+        return data
+
+
 class TestMockOnboardValidation(unittest.TestCase):
     def test_invalid_params_rejected_4002(self):
         task, code, reason = MockOnboard.validateTask(
@@ -38,6 +49,12 @@ class TestMockOnboardValidation(unittest.TestCase):
         self.assertIsNone(task)
         self.assertEqual(code, int(AckCode.UNSUPPORTED))
 
+    def test_missing_required_param_rejected_4002(self):
+        task, code, reason = MockOnboard.validateTask(task_message(params={}))
+        self.assertIsNone(task)
+        self.assertEqual(code, int(AckCode.BAD_PARAMS))
+        self.assertIn("height_m", reason)
+
     def test_valid_follow_gets_defaults(self):
         task, code, reason = MockOnboard.validateTask(
             task_message(task_type="FOLLOW", params={})
@@ -47,52 +64,6 @@ class TestMockOnboardValidation(unittest.TestCase):
         self.assertEqual(task.task_type, TaskType.FOLLOW)
         self.assertAlmostEqual(task.params["follow_distance_m"], 1.5)
         self.assertEqual(reason, "")
-
-    def test_forward_valid(self):
-        task, code, reason = MockOnboard.validateTask(
-            task_message(task_type="FORWARD", params={"distance_m": -3.0})
-        )
-        self.assertIsNotNone(task)
-        self.assertEqual(code, int(AckCode.OK))
-        self.assertEqual(task.task_type, TaskType.FORWARD)
-        self.assertAlmostEqual(task.params["distance_m"], -3.0)
-        self.assertEqual(reason, "")
-
-    def test_stop_target_mismatch_rejected_4002(self):
-        mock = MockOnboard()
-        mock._task = None  # 无活动任务
-        sent = []
-        mock._send_raw = lambda data: sent.append(Message.decode(data)) or True
-        mock._handle_task(
-            task_message(task_id=1002, seq=2, task_type="STOP", params={"target_task_id": 1001})
-        )
-        self.assertEqual(sent[0].msg_type, "ack")
-        self.assertFalse(sent[0].payload["accepted"])
-        self.assertEqual(sent[0].payload["code"], int(AckCode.BAD_PARAMS))
-
-    def test_stop_confirms_matching_target(self):
-        import threading
-        from ground_station.models import MissionTask
-
-        mock = MockOnboard()
-        follow = MissionTask(
-            task_id=1001, task_type=TaskType.FOLLOW, params={"follow_distance_m": 1.5}
-        ).with_defaults()
-        mock._task = follow
-        abort = threading.Event()
-        mock._abort_event = abort
-        sent = []
-        mock._send_raw = lambda data: sent.append(Message.decode(data)) or True
-
-        mock._handle_task(
-            task_message(task_id=1002, seq=2, task_type="STOP", params={"target_task_id": 1001})
-        )
-        self.assertTrue(abort.is_set())
-        self.assertEqual(sent[0].msg_type, "ack")
-        self.assertTrue(sent[0].payload["accepted"])
-        statuses = [item for item in sent if item.msg_type == "status"]
-        self.assertEqual([item.payload["state"] for item in statuses], [1, 2, 3])
-        self.assertEqual(statuses[-1].task_id, 1002)
 
     def test_duplicate_task_only_acks_again(self):
         mock = MockOnboard(time_scale=0.01)
@@ -127,6 +98,31 @@ class TestMockOnboardValidation(unittest.TestCase):
         mock._send_heartbeat()
         self.assertEqual(sent[0].msg_type, "heartbeat")
         self.assertEqual(sent[0].task_id, 1)
+
+    def test_major_version_mismatch_is_rejected(self):
+        # 契约 §7：接收方主版本不一致必须拒绝连接。mock 代表机载端，也须一致。
+        mock = MockOnboard()
+        handled = []
+        mock._handle_message = handled.append
+        message = Message.build("heartbeat", 1, 1, {"state": 0}, protocol_version="2.0")
+
+        with self.assertLogs("ground.mock", level="ERROR") as logs:
+            mock._read_loop(_FakeSocket(message.encode()))
+
+        self.assertEqual(handled, [])
+        self.assertIn("主版本", "\n".join(logs.output))
+
+    def test_minor_version_mismatch_is_accepted(self):
+        # 契约 §7：次版本不一致正常通信。
+        mock = MockOnboard()
+        handled = []
+        mock._handle_message = handled.append
+        message = Message.build("heartbeat", 1, 1, {"state": 0}, protocol_version="1.9")
+
+        mock._read_loop(_FakeSocket(message.encode()))
+
+        self.assertEqual(len(handled), 1)
+        self.assertEqual(handled[0].protocol_version, "1.9")
 
 
 if __name__ == "__main__":

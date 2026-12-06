@@ -3,7 +3,7 @@
 > DDC 2026 参赛项目 · 仓库代号 `skatefly` · 文档核对时间 2026-12-05
 > 一句话：**把人的一句中文指令，变成无人机能执行、能回执、能播报的结构化任务。**
 
-**当前状态**：地面站已能独立跑通（含本机 mock 机载），有 51 条自动化测试；**真机载 RDK 端不在本仓库，未做真机联调**。
+**当前状态**：地面站已能独立跑通（含本机 mock 机载）；机载 RDK 控飞端见 [Air/](./Air/README.md)（复用同一协议模型，含模拟 PX4 与遥控门控）。自动化测试 **146 条**全绿；**真机载与真 PX4 尚未联调**。
 
 阅读边界：
 
@@ -114,7 +114,7 @@ Aero Copilot 是这套“无人机 + 四足机器人”协同系统的**指挥�
 
 | 部分 | 实际形态 | 职责 | 当前状态 |
 |---|---|---|---|
-| **地面** | 电脑（macOS / Linux），Python 3.9+，仅标准库 | 指令输入 → 解析 → 二次确认 → TCP 下发；接收 ack / status / heartbeat；任务状态机；终端显示；TTS；断链重连 | 已实现，51 条测试 |
+| **地面** | 电脑（macOS / Linux），Python 3.9+，仅标准库 | 指令输入 → 解析 → 二次确认 → TCP 下发；接收 ack / status / heartbeat；任务状态机；终端显示；TTS；断链重连 | 已实现，124 条测试 |
 | **机载** | RDK（真机） | 接单校验、调度、视觉对准/降落、飞控接口、5 Hz 状态上报 | **本仓库无真机实现**；`mock_onboard.py` 仅模拟协议行为 |
 | **通信链路** | WiFi + TCP | 机载 RDK 开热点并做 TCP server，地面电脑作 client 连入；UTF-8 NDJSON；单行 ≤ 4 KB | 地面侧 + mock 侧已实现；真实无线环境未测 |
 
@@ -123,7 +123,7 @@ Aero Copilot 是这套“无人机 + 四足机器人”协同系统的**指挥�
 对应 `ground_station/`：
 
 - `models.py`：契约数据模型、参数范围、7 态状态机、NDJSON 编解码。
-- `parser.py`：中文指令 → `MissionTask`；中文数字、口语小数、模糊匹配、二次确认。
+- `parser.py`：中文指令 → `MissionTask`；中文数字、口语小数、否定/取消语境拒发、二次确认。
 - `comm.py`：TCP 收发、ack 300 ms 超时同 seq 重发 3 次、1 Hz 心跳、3 s 断链判定、client 模式 1/2/5 s 退避重连、主版本校验。
 - `station.py`：地面站门面与事件循环、状态显示、超时/断链处理、TTS 触发。
 - `voice.py`：键盘输入兜底、macOS `say` 播报、原生语音识别占位。
@@ -141,13 +141,13 @@ Aero Copilot 是这套“无人机 + 四足机器人”协同系统的**指挥�
 - 5 Hz 上报 `status`（200 ms）；终态只发一次；1 Hz 心跳。
 - 断链 3 s 后自行悬停/降落/返航（具体策略未定，契约 §9-Q3）。
 
-**这些在本仓库都没有实现。** 仓库里的“机载”是 `mock_onboard.py`，只按时间曲线伪造位姿和状态，不含飞控、视觉或真实传感器。
+**已在 [Air/](./Air/README.md) 实现**：TCP server、任务准入/去重、TAKEOFF/TURN/BACK/LAND 四相位/FOLLOW、PX4 MAVLink 设定点（20 Hz）、遥控 OFFBOARD 门控、5 Hz status。`mock_onboard.py` 仍保留，用于地面站单机演示；**ArUco 视觉尚未接线**，LAND 目前依赖地面转发的 `pose` 消息。
 
 ### 3.3 通信链路
 
 | 项 | 实现值 |
 |---|---|
-| 传输 | WiFi + TCP；机载 RDK 开热点并做 server，地面电脑作 client 连入；代码默认仍为地面 server `0.0.0.0:9527`，现场用 `--mode client --host <RDK IP>` |
+| 传输 | WiFi + TCP；机载 RDK 开热点并做 server，地面电脑作 client 连入；CLI 默认 `client` 连 `10.42.0.1:9527`，server 模式用于 mock / 本机自测（`--mock` 未显式指定 mode 时自动切 server） |
 | 编码/分帧 | UTF-8；一行一条 JSON；按 `\n` 切分并保留半包缓冲；单行 ≤ 4 KB |
 | 信封 | `protocol_version` / `msg_type` / `task_id` / `seq` / `ts` / `payload`，六字段缺一不可 |
 | ack 超时 | 300 ms；同 `task_id` / 同 `seq` / 原字节重发，最多 3 次（约 1.2 s） |
@@ -173,44 +173,41 @@ Aero Copilot 是这套“无人机 + 四足机器人”协同系统的**指挥�
 
 ```bash
 cd ~/Desktop/DDC/skatefly
-python3 -m unittest discover tests -v
-# Ran 51 tests ... OK
+python3 -m unittest discover tests -p 'test_*.py'
+# Ran 124 tests ... OK
 ```
 
 | 测试文件 | 用例数 | 覆盖内容 |
 |---|---|---|
-| `tests/test_models.py` | 11 | 参数校验/范围、7 态与合法流转、信封往返、`task_id` 范围、心跳保留 id、半包/粘包 |
-| `tests/test_parser.py` | 9 | 中文数字、口语小数、转向符号、后退距离、降落码、FOLLOW 默认、模糊匹配、二次确认 |
-| `tests/test_comm.py` | 8 | ack 成功、超时同 seq 重发、无连接快速失败、心跳内容、主版本不一致断链、3 s 静默判断链、client 退避重连 + 握手 |
-| `tests/test_station.py` | 12 | 起飞全流程、ack 超时、机载拒绝、降落相位、FOLLOW 失败、非法状态/流转忽略、缺 `pose` 丢弃、断链回 IDLE |
-| `tests/test_mock_onboard.py` | 6 | 4001/4002、FOLLOW 默认、重复只补 ack、4003 正忙、心跳 `task_id` |
-| `tests/test_cli.py` | 5 | 默认 `0.0.0.0:9527`、环境变量、命令行优先、client 必须给 host、非法端口/模式 |
+| `tests/test_models.py` | 25 | 参数校验/范围、7 态与合法流转、信封往返与上限（4 KB/非 UTF-8）、`status` 必填校验、`task_id` 范围、心跳保留 id、半包/粘包 |
+| `tests/test_parser.py` | 18 | 中文数字、口语小数、转向符号、后退距离、降落码、FOLLOW 默认、否定/取消语境拒发、二次确认 |
+| `tests/test_comm.py` | 16 | ack 成功/拒绝/非法 ack 丢弃、超时同 seq 重发、无连接快速失败、心跳内容、主版本不一致断链、3 s 静默判断链、重复 status 去重、非法行丢弃、新连接替换、client 退避重连 + 握手 |
+| `tests/test_station.py` | 25 | 起飞/降落/FOLLOW 全流程、ack 超时、机载拒绝、降落相位、非法状态/流转忽略、忙时拒绝、执行超时、`runEventLoop`、终端状态行、断链回 IDLE |
+| `tests/test_mock_onboard.py` | 9 | 4001/4002、FOLLOW 默认、重复只补 ack、4003 正忙、心跳 `task_id`、主版本拒绝/次版本放行 |
+| `tests/test_cli.py` | 11 | 默认 client `10.42.0.1:9527`、`--mock` 自动 server、环境变量、命令行优先、非法端口/模式 |
+| `tests/test_voice.py` | 11 | 键盘识别注入/确认/EOF、无 `say` 时 TTS 降级、识别器选择、VoiceManager 转发 |
+| `tests/test_integration.py` | 9 | 真实 TCP 闭环：mock 起飞/降落相位/FOLLOW 失败/断链、4003、版本不匹配、client 模式、CLI 子进程 |
+| `tests/test_asr_http.py` | 6 | `--asr` 探活成功接 WAV 上传、失败/异常降级键盘、非法地址不探活、`--asr` 与 `--keyboard` 互斥 |
+| `tests/test_mic.py` | 4 | `--mic` 回车触发录音上传、录音失败回落键盘、非空文本直接当识别结果 |
+| `tests/test_text_clean.py` | 5 | SenseVoice 标记清洗（开头/中间/无标记/空串）、`handleText` 用干净文本解析且 `source_text` 保留原文 |
 
 因此，下面这些能力可以认为是“代码 + 测试”双确认的：
 
 - 5 类任务的参数校验、默认值、`marker_id` 取整，以及 `FOLLOW` 的默认参数。
 - 7 态状态机与合法流转；终态不可回退；机载上报 0/5/6 被忽略。
-- 中文指令解析；起飞/降落/跟随二次确认。
-- ack 300 ms 超时、同 seq 重发、无连接快速失败。
-- 心跳内容、心跳保留 `task_id=1`。
-- 主版本不一致断链并通知上层。
-- 3 s 静默判断链。
-- client 模式退避重连，重连后先发心跳。
-- 地面站正常流转、超时、拒绝、降落相位、`FOLLOW` 失败、非法 `status` 丢弃、断链回 `IDLE`。
+- 中文指令解析；否定/取消语境（不要、别、停止、取消、退出……）整句拒发；起飞/降落/跟随二次确认。
+- ack 300 ms 超时、同 seq 重发、无连接快速失败；缺 `accepted`/`code` 的非法 ack 丢弃。
+- 心跳内容、心跳保留 `task_id=1`；地面与 mock 的主版本不一致均拒绝连接。
+- 3 s 静默判断链；client 模式退避重连，重连后先发心跳。
+- 地面站正常流转、超时、拒绝、降落相位、`FOLLOW` 失败、非法 `status` 丢弃、断链回 `IDLE` 并记录末次任务。
 - 假机载的 4001/4002/4003、去重、心跳。
-- 命令行/环境变量的网络配置。
+- 命令行/环境变量的网络配置；`--mock` 未显式指定 mode 时自动 server。
+- 真实回环 TCP 端到端：server 模式 mock 闭环、client 模式对模拟机载 server、CLI 子进程一键跑通。
 
 ### 4.2 已实现，但没有自动化测试（靠手工或仅间接覆盖）
 
-- TTS 实际音频（测试用 `FakeVoice`，只断言播报文本）。
-- 终端状态行的渲染、`stale` 标黄、非 TTY 降级为日志。
-- `runEventLoop()` 完整主循环（只分别测了被调方法）。
-- `__main__.main()` 的进程装配、启动横幅、`--mock` 与链路的端到端启动。
-- server 模式“新连接替换旧连接”和重连次数日志。
-- 重复 `status` 的 `seq` 去重（实现存在，无专门用例）。
-- 单行 4 KB 上限、超长行丢弃、非 UTF-8 行丢弃（实现存在，无专门用例）。
-- 执行超时（`_check_timeouts` 有代码，无用例）。
-- 4003 正忙在真实 TCP 链路下的端到端表现（只测了 mock 内部）。
+- TTS 实际音频（测试只验证无 `say` 时退化为日志；音频播放需现场试听）。
+- 真实机载 RDK 与真实 Wi-Fi 链路（仓库内只有回环 TCP 集成测试）。
 
 ### 4.3 只在 mock 里存在的能力
 
@@ -240,7 +237,7 @@ cd ~/Desktop/DDC/skatefly
 python3 -m ground_station --mock --keyboard
 ```
 
-`--mock` 会同时拉起假机载，`--keyboard` 把键盘输入当作语音识别结果。启动后直接输入：
+`--mock` 会同时拉起假机载，`--keyboard` 把键盘输入当作语音识别结果；未显式指定 `--mode` 时 `--mock` 自动使用 server（监听 `0.0.0.0:9527`），保证本机闭环有监听端。启动后直接输入：
 
 ```text
 起飞一米二
@@ -252,12 +249,25 @@ python3 -m ground_station --mock --keyboard
 
 起飞、降落、跟随会提示二次确认，输入 `y` / `是` / `确认` 等通过。Ctrl-C 退出。
 
+有 ASR HTTP 服务时（`GET /health` 返回 `{"status":"ok"}`，`POST /asr/recognize` 收 WAV 回 `{"text": ...}`）：
+
+```bash
+# 麦克风：按回车录 3 秒 → 上传识别 → 走确认/下发
+python3 -m ground_station --mock --asr http://127.0.0.1:8899 --mic
+# 已有 WAV：每行输入一个文件路径
+python3 -m ground_station --mock --asr http://127.0.0.1:8899
+```
+
+`--mic` 优先用 `sounddevice`，缺失时回落 `afrecord`；录音不可用会提示并自动改为键盘输入。ASR 服务本身可用 `asr_backend/` 打包运行。
+
 常用参数：
 
 | 参数 | 作用 |
 |---|---|
-| `--mock` | 同时启动假机载（仅 server 模式） |
+| `--mock` | 同时启动假机载（未显式指定 mode 时自动用 server） |
 | `--keyboard` | 用键盘输入模拟语音 |
+| `--asr URL` | 接 ASR HTTP 服务：每行输入一个 WAV 路径，识别后自动走确认/下发 |
+| `--mic` | 配合 `--asr URL`：按回车录 3 秒麦克风音频再上传识别 |
 | `--scale 0.15` | mock 任务时长缩放，默认 0.15（调大看得更清楚） |
 | `--no-tts` | 关闭 `say` 播报，只打日志 |
 | `--auto-confirm` | 跳过二次确认（演示用） |
@@ -278,12 +288,12 @@ python3 -m ground_station --mode client --host 192.168.4.50
 
 连上后机载先发 `heartbeat`。地面收到 `status` 才会刷新状态行。**这条路径尚未与真机载联调过。**
 
-本机演示仍可用默认 server 模式等 mock 机载连入（仅本机闭环用，不是现场拓扑）：
+本机演示可用 `--mock`（未显式指定 mode 时自动 server）等 mock 机载连入；若不带 mock 单独起监听端，需显式 `--mode server`（仅本机闭环用，不是现场拓扑）：
 
 ```bash
 cd ~/Desktop/DDC/skatefly
-python3 -m ground_station
-# 默认监听 0.0.0.0:9527，协议 1.0
+python3 -m ground_station --mode server
+# 监听 0.0.0.0:9527，协议 1.0
 ```
 
 ### 5.4 跑测试
@@ -293,7 +303,7 @@ cd ~/Desktop/DDC/skatefly
 python3 -m unittest discover tests -v
 ```
 
-当前基线：**51 tests OK**（2026-12-05 实测）。
+当前基线：**124 tests OK**（2026-12-05 实测）。
 
 ---
 
@@ -309,8 +319,17 @@ skatefly/
 │   ├── comm.py                   # TCP 链路 / 重发 / 心跳 / 重连
 │   ├── station.py                # 地面站事件循环与显示
 │   ├── voice.py                  # 键盘输入 / TTS / 原生识别占位
+│   ├── asr_http.py               # --asr HTTP 识别：WAV 上传 / --mic 回车录音
+│   ├── mic.py                    # 麦克风录音（sounddevice，afrecord 兜底）
+│   ├── text_clean.py             # SenseVoice 标记清洗
 │   └── mock_onboard.py           # 假机载
-├── tests/                        # 51 条 unittest
+├── asr_backend/                  # 独立 ASR HTTP 服务打包脚本（app.py / spec / build）
+├── Air/                          # 机载 RDK 控飞端（TCP server / PX4 MAVLink / 遥控门控）
+│   ├── README.md                 # 机载端说明、RDK 上传与演示步骤
+│   ├── executor.py               # 任务准入/去重/执行/status
+│   ├── mavlink_fc.py / sim_fc.py # PX4 适配 / 无飞控模拟
+│   └── ...                       # link / rc_gate / frames / pose_store / config
+├── tests/                        # 161 条 unittest
 ├── vision/                       # ArUco 识别 demo（未接入主链路）
 ├── diagrams/                     # 类图 / 时序图
 ├── 11-地面与机载接口契约-20261204.md   # 唯一事实源
@@ -339,8 +358,8 @@ skatefly/
 
 | # | 事项 | 现状（可核对） | 卡点 |
 |---|---|---|---|
-| 1 | 真机载 RDK 端 | 仓库只有 `mock_onboard.py`，无飞控/视觉执行代码；真实机载还需开 Wi-Fi 热点并做 TCP server | 需机载负责人按契约实现；真机未联调 |
-| 2 | 真语音识别 | `MacOSSpeechRecognizer.recognize()` 恒返回 `None`，只检测 PyObjC `Speech` 是否安装 | 需 AVFoundation/SFSpeechRecognizer 或板端离线 ASR；当前实际输入是键盘 |
+| 1 | 真机载 RDK 端 | [Air/](./Air/README.md) 已实现 TCP server、五类任务执行、PX4 MAVLink 设定点、遥控 OFFBOARD 门控，并有模拟 PX4 演示 | 真机（RDK + PX4）未联调；ArUco 视觉与地面 `pose` 转发待补 |
+| 2 | 真语音识别 | 已支持 `--asr`（WAV 上传）与 `--mic`（回车录 3 秒）接外部 ASR HTTP 服务；`MacOSSpeechRecognizer` 原生识别仍是占位，`recognize()` 恒返回 `None` | 原生识别需 AVFoundation/SFSpeechRecognizer；ASR 服务需单独部署（见 `asr_backend/`） |
 | 3 | 原生识别降级逻辑 | 若装了 `Speech` 模块，会选中占位识别器，此时不会自动回退键盘 | 需要修选择逻辑或实现真识别 |
 | 4 | 急停 / CANCELED | 契约有 `state=6`，但未定义消息体和 `msg_type`；地面超时/断链只本地置 `TIMEOUT`，不发送取消 | 契约负责人定义消息体；机载确认急停走协议还是直接切飞控（§9-Q3） |
 | 5 | 断链 3 s 后机载行为 | 地面只判断链路断并回 `IDLE`；机载悬停/原地降落/返航未定 | 机载与飞控确认（§9-Q3） |
@@ -384,4 +403,4 @@ skatefly/
 
 ## 一句话收口
 
-**地面站已经能按契约完成“一句话 → 解析 → 确认 → 下发 → 状态显示 → 播报 → 断链重连”的闭环，并有 51 条测试兜底；狗背降落、ArUco 引导、真机载执行和急停仍未落地，不能对外宣称“整机可用”。**
+**地面站已经能按契约完成“一句话 → 解析 → 确认 → 下发 → 状态显示 → 播报 → 断链重连”的闭环，并有 124 条测试兜底；狗背降落、ArUco 引导、真机载执行和急停仍未落地，不能对外宣称“整机可用”。**

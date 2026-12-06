@@ -1,7 +1,8 @@
 # =====================================================================
 # 文件标注（新增注释块，作者原有 docstring 与逻辑均未改动）
 # 职责：把一句中文/语音识别文本解析成 MissionTask（严格多字关键词 + 正则），
-#     并对高危动作（起飞/降落/跟随）做二次确认；协议未定义的指令只给提示不下发。
+#     否定/取消语境整句拒绝，并对高危动作（起飞/降落/跟随）做二次确认；
+#     协议未定义的指令只给提示不下发。
 # 依赖/被调用：被 station.GroundStation.handleText 调用、被 tests/test_parser.py 测试；
 #     依赖 models.MissionTask/TaskType/InvalidParams；可 `python3 -m ground_station.parser` 自测。
 # 接口契约：§3 TaskType 与固定参数键名（height_m/angle_deg/distance_m/marker_id…）；
@@ -14,6 +15,7 @@
 识别口径（防误触发）：
 - 关键词全部为多字词，不再保留「跟」「转」「降」「退」等单字；
 - 不再做 difflib 模糊匹配，宁可漏识别也不误下发；
+- 否定/取消语境（不要、别、停止、取消、退出……）整句拒绝下发；
 - 长度类数值必须带单位（米 / 公分），裸数字一律不猜。
 """
 
@@ -29,46 +31,22 @@ from .models import InvalidParams, MissionTask, TaskType
 
 logger = logging.getLogger("ground.parser")
 
-_FOLLOW_EXIT = re.compile(
-    r"(?:退出|停止|取消|结束|别跟了)[\s，,。.!！?？、;；:：…—-]*跟随"
-    r"[\s，,。.!！?？、;；:：…—吧啊呀啦了呢哦噢嘛呗-]*"
-)
-
-
-def is_follow_exit(text: str) -> bool:
-    return _FOLLOW_EXIT.fullmatch(text.strip()) is not None
-
-
-_STOP_COMMAND = re.compile(
-    r"(?:停止|停下|停住|急停|紧急停止)"
-    r"[\s，,。.!！?？、;；:：…—-]*"
-)
-
-
-def is_stop_command(text: str) -> bool:
-    """「停止」类指令（非「停止跟随」——后者由 is_follow_exit 先命中）。"""
-    return _STOP_COMMAND.fullmatch((text or "").strip()) is not None
-
-
-# 前进/后退共用 TaskType.FORWARD，用 distance_m 符号区分方向。
-_FORWARD_KEYWORDS = ("往前走", "向前走", "向前进", "前进", "向前")
-_BACKWARD_KEYWORDS = ("往后退", "向后退", "后退", "退后", "倒退", "向后", "往后")
-
 # 已实现 TaskType 的关键词表：全部为多字词，避免单字误触发。
 KEYWORD_TABLE: Dict[TaskType, Tuple[str, ...]] = {
     TaskType.TAKEOFF: ("起飞", "升空", "飞起来", "起航"),
     TaskType.TURN: ("向左转", "向右转", "左转", "右转", "转向", "调头"),
-    TaskType.FORWARD: _FORWARD_KEYWORDS + _BACKWARD_KEYWORDS,
+    TaskType.BACK: ("向后退", "后退", "退后", "倒退"),
     TaskType.LAND: ("降落", "着陆", "落下"),
     TaskType.FOLLOW: ("跟着我", "跟随", "跟着", "跟踪", "跟上"),
 }
 
 # 功能设计已约定、但协议 §3 尚未定义对应 TaskType 的指令。
-# TODO(契约缺口): 左移 / 右移 / 上升 / 下降 / 自动降落(AUTOLAND) / 返航 / 取消
+# TODO(契约缺口): 前进 / 左移 / 右移 / 上升 / 下降 / 自动降落(AUTOLAND) / 返航 / 取消
 #   在协议 §3 中没有 TaskType 与 params 键名。这里只负责「听懂 + 明确提示」，
-#   不往协议里自造新类型；待契约负责人补齐（建议 STRAFE_LEFT /
+#   不往协议里自造新类型；待契约负责人补齐（建议 FORWARD / STRAFE_LEFT /
 #   STRAFE_RIGHT / ASCEND / DESCEND / AUTOLAND / RETURN / CANCEL）后再接入 MissionTask。
 _UNSUPPORTED_COMMANDS: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
+    ("前进", "FORWARD", ("向前进", "前进", "向前")),
     ("左移", "STRAFE_LEFT", ("向左平移", "左移", "左侧移")),
     ("右移", "STRAFE_RIGHT", ("向右平移", "右移", "右侧移")),
     ("上升", "ASCEND", ("上升", "升高", "爬升")),
@@ -82,10 +60,8 @@ _TASK_NAMES = {
     TaskType.TAKEOFF: "起飞",
     TaskType.TURN: "转向",
     TaskType.BACK: "后退",
-    TaskType.FORWARD: "移动",
     TaskType.LAND: "降落",
     TaskType.FOLLOW: "跟随",
-    TaskType.STOP: "停止",
 }
 
 _CN_DIGITS = {
@@ -151,6 +127,28 @@ def cn_to_number(text: str) -> Optional[float]:
 def _normalize(text: str) -> str:
     """去掉空白与中文标点，保留小数点，便于关键词/数字匹配。"""
     return re.sub(r"[\s，,。！!？?、；;：:、“”\"'（）()]+", "", text or "")
+
+
+# 否定/取消语境：整句命中即拒绝下发，避免「不要后退三米」被当成 BACK 执行。
+# 多字词在句内任意位置都算否定；单字「别/勿」要求紧跟任务关键词（可隔一个常见副词），
+# 避免「特别提示」里的「别」误伤正常指令。
+_NEGATION_WORDS = (
+    "不要", "不用", "不必", "无需", "禁止", "切勿", "停止", "取消", "退出", "结束",
+)
+_NEGATION_PREFIXES = ("别", "勿")
+_NEGATION_ADVERBS = ("再", "着急", "急", "着", "马上", "立刻", "立即", "赶紧", "继续", "慢慢")
+
+
+def _find_negation(norm: str, keyword: str) -> Optional[str]:
+    """返回命中的否定词；未命中返回 None。"""
+    for word in _NEGATION_WORDS:
+        if word in norm:
+            return word
+    adverb = "(?:%s)?" % "|".join(_NEGATION_ADVERBS)
+    for prefix in _NEGATION_PREFIXES:
+        if re.search(re.escape(prefix) + adverb + re.escape(keyword), norm):
+            return prefix
+    return None
 
 
 def _extract_meters(text: str) -> Optional[float]:
@@ -256,6 +254,23 @@ class CommandParser:
             return ParseResult(error="未识别到任务关键词")
 
         _keyword, task_type, unsupported = match
+        negation = _find_negation(norm, _keyword)
+        if negation is not None:
+            # 单独「取消」是协议未定义的 CANCEL 指令，保留原有「未定义」提示；
+            # 其余否定语境一律拒绝，尤其是无需二次确认的 TURN/BACK。
+            standalone_cancel = (
+                unsupported is not None
+                and unsupported[1] == "CANCEL"
+                and norm in ("取消", "中止")
+            )
+            if not standalone_cancel:
+                logger.warning(
+                    "识别到否定/取消语境「%s」（关键词「%s」），整句拒绝下发",
+                    negation,
+                    _keyword,
+                )
+                return ParseResult(error="识别到否定/取消指令，未下发；如需执行请使用肯定句")
+
         if task_type is None:
             assert unsupported is not None
             label, expected = unsupported
@@ -286,12 +301,11 @@ class CommandParser:
                 return ParseResult(error="转向缺少角度，例如「右转90度」")
             params["angle_deg"] = -angle if ("左" in direction or "逆" in norm) else angle
 
-        elif task_type is TaskType.FORWARD:
+        elif task_type is TaskType.BACK:
             distance = _extract_meters(norm)
             if distance is None:
-                return ParseResult(error="移动缺少距离（需带单位），例如「前进三米」「后退三米」")
-            backward = any(keyword in norm for keyword in _BACKWARD_KEYWORDS)
-            params["distance_m"] = -abs(distance) if backward else abs(distance)
+                return ParseResult(error="后退缺少距离（需带单位），例如「后退三米」")
+            params["distance_m"] = abs(distance)
 
         elif task_type is TaskType.LAND:
             marker = self._extract_marker(norm)

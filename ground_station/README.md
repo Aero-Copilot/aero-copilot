@@ -60,7 +60,7 @@ python3 -m unittest discover tests -v
 
 ## TODO（必须等真机/机载确认）
 
-1. **macOS 语音识别**：`voice.MacOSSpeechRecognizer` 仅检测 PyObjC `Speech` 是否安装，未实现采集；本机无第三方库，暂用键盘。真机需 AVFoundation/SFSpeechRecognizer 或板端离线 ASR。
+1. **macOS 语音识别**：`voice.MacOSSpeechRecognizer` 仅检测 PyObjC `Speech` 是否安装，未实现采集；已支持 `--asr`（WAV 上传）与 `--mic`（回车录 3 秒）接外部 ASR HTTP 服务，原生识别仍需 AVFoundation/SFSpeechRecognizer。
 2. **真机载联调**：`mock_onboard.py` 的位姿是理想曲线；需替换为真飞控反馈（ENU、米、机载时钟）。
 3. **CANCELED 消息体**：契约 §4 有 state=6、§5 又要求「机载收到 CANCELED 后 stop()」，但未定义消息体/msg_type。代码在 `station._check_timeouts` 与 `_handle_link_change` 用 TODO 标出应发位置，未自造格式。
 4. **心跳 task_id 语义**：§1 要求 1–2147483647、§2.4 心跳无任务。当前取保留值 1，需与机载约定。

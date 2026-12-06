@@ -1,8 +1,9 @@
 # =====================================================================
 # 文件标注（新增注释块，作者原有 docstring 与逻辑均未改动）
-# 职责：验证 TCP 通信链路：ack 成功、ack 超时同 seq 重发、无连接快速失败、
+# 职责：验证 TCP 通信链路：ack 成功/拒绝/非法 ack 丢弃、ack 超时同 seq 重发、无连接快速失败、
 #     心跳内容与保留 task_id、主版本不一致断链、3 s 静默断链、
-#     client 模式退避重连后先发心跳握手。
+#     client 模式退避重连后先发心跳握手、重复 status seq 去重、非法行丢弃、
+#     server 模式新连接替换旧连接与重连次数日志。
 # 依赖/被调用：由 `python3 -m unittest discover tests` 发现执行；
 #     依赖 ground_station.comm.CommLink/LineBuffer、ground_station.models。
 # 接口契约：§1（NDJSON）、§2.4 心跳、§5（ack 超时/重发/去重/断链/重连退避）、§7 版本兼容。
@@ -16,7 +17,23 @@ import time
 import unittest
 
 from ground_station.comm import CommLink, LineBuffer
-from ground_station.models import Message, MissionTask, TaskType
+from ground_station.models import MAX_LINE_BYTES, Message, MissionTask, TaskType
+
+
+def valid_status_payload(state=2, z=1.2):
+    return {
+        "state": state,
+        "pose": {
+            "x": 0.0,
+            "y": 0.0,
+            "z": z,
+            "timestamp": 1,
+            "distance": -1.0,
+            "yaw_error": 0.0,
+        },
+        "battery": 88.0,
+        "error_code": 0,
+    }
 
 
 def free_port():
@@ -216,6 +233,178 @@ class TestCommLink(unittest.TestCase):
         self.assertFalse(comm.isLinkUp())
         sock.close()
         comm.stop()
+
+
+    def test_ack_rejection_carries_code_and_reason(self):
+        def reply(sock, message):
+            if message.msg_type == "task":
+                ack = Message.build(
+                    "ack",
+                    message.task_id,
+                    message.seq,
+                    {"accepted": False, "code": 4003, "reason": "busy"},
+                )
+                sock.sendall(ack.encode())
+
+        self._start_client(reply)
+        result = self.comm.sendTask(make_takeoff())
+        self.assertTrue(result.acked)
+        self.assertFalse(result.accepted)
+        self.assertEqual(result.code, 4003)
+        self.assertEqual(result.reason, "busy")
+        self.assertFalse(result.ok)
+
+    def test_malformed_ack_missing_code_is_ignored(self):
+        # 契约 §2.2：accepted/code 必填；非法 ack 不能当成接单，应按 ack 超时继续重发。
+        def reply(sock, message):
+            if message.msg_type == "task":
+                ack = Message.build(
+                    "ack", message.task_id, message.seq, {"accepted": True}
+                )
+                sock.sendall(ack.encode())
+
+        self._start_client(reply)
+        result = self.comm.sendTask(make_takeoff())
+
+        self.assertFalse(result.acked)
+        self.assertEqual(result.reason, "ack timeout")
+        self.assertTrue(wait_until(lambda: len(self.received) >= 4, timeout=1.0))
+        self.assertEqual(len(self.received), 4)
+
+    def test_malformed_ack_wrong_field_types_is_ignored(self):
+        def reply(sock, message):
+            if message.msg_type == "task":
+                ack = Message.build(
+                    "ack",
+                    message.task_id,
+                    message.seq,
+                    {"accepted": "yes", "code": "0"},
+                )
+                sock.sendall(ack.encode())
+
+        self._start_client(reply)
+        result = self.comm.sendTask(make_takeoff())
+
+        self.assertFalse(result.acked)
+        self.assertEqual(result.reason, "ack timeout")
+
+    def test_duplicate_status_seq_is_ignored(self):
+        # 契约 §5：同一 task_id 的 status.seq 只处理一次。
+        statuses = []
+        self.comm.on_status = statuses.append
+
+        def run():
+            sock = socket.create_connection(("127.0.0.1", self.port), timeout=2.0)
+            try:
+                for z in (1.0, 2.0):
+                    message = Message.build("status", 1001, 7, valid_status_payload(z=z))
+                    sock.sendall(message.encode())
+                time.sleep(0.3)
+            finally:
+                sock.close()
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        self.threads.append(thread)
+
+        self.assertTrue(wait_until(lambda: bool(statuses), timeout=1.0))
+        time.sleep(0.1)
+        self.assertEqual(len(statuses), 1)
+        self.assertAlmostEqual(statuses[0].payload["pose"]["z"], 1.0)
+
+    def test_invalid_status_is_not_forwarded(self):
+        # 契约 §2.3：缺 pose 的 status 整条丢弃，不能回调给上层。
+        statuses = []
+        self.comm.on_status = statuses.append
+
+        def run():
+            sock = socket.create_connection(("127.0.0.1", self.port), timeout=2.0)
+            try:
+                missing_pose = Message.build(
+                    "status", 1001, 1, {"state": 2, "battery": 90.0, "error_code": 0}
+                )
+                valid = Message.build("status", 1001, 2, valid_status_payload())
+                sock.sendall(missing_pose.encode() + valid.encode())
+                time.sleep(0.2)
+            finally:
+                sock.close()
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        self.threads.append(thread)
+
+        self.assertTrue(wait_until(lambda: bool(statuses), timeout=1.0))
+        time.sleep(0.1)
+        self.assertEqual([message.seq for message in statuses], [2])
+
+    def test_garbage_and_overlong_lines_do_not_break_stream(self):
+        # 契约 §1：非 UTF-8 / 超 4 KB 行丢弃，后续合法消息照常处理。
+        heartbeats = []
+        self.comm.on_heartbeat = heartbeats.append
+
+        def run():
+            sock = socket.create_connection(("127.0.0.1", self.port), timeout=2.0)
+            try:
+                sock.sendall(b"\xff\xfe\n")
+                sock.sendall(b"x" * (MAX_LINE_BYTES + 10) + b"\n")
+                sock.sendall(Message.build("heartbeat", 1, 1, {"state": "IDLE"}).encode())
+                time.sleep(0.3)
+            finally:
+                sock.close()
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        self.threads.append(thread)
+
+        self.assertTrue(wait_until(lambda: bool(heartbeats), timeout=1.0))
+        self.assertEqual(len(heartbeats), 1)
+        self.assertTrue(self.comm.isLinkUp())
+
+    def test_new_connection_replaces_old_one(self):
+        # server 模式：新连接顶掉旧连接，链路保持，旧 socket 被关闭。
+        first = socket.create_connection(("127.0.0.1", self.port), timeout=2.0)
+        self.assertTrue(wait_until(self.comm.isLinkUp, timeout=1.0))
+        with self.assertLogs("ground.comm", level="INFO") as logs:
+            second = socket.create_connection(("127.0.0.1", self.port), timeout=2.0)
+            self.assertTrue(
+                wait_until(lambda: self.comm._connection_count >= 2, timeout=1.0),
+                "第二个连接未被接受",
+            )
+        self.assertTrue(any("重连成功" in line for line in logs.output), "未记录重连次数")
+        try:
+            self.assertTrue(
+                wait_until(
+                    lambda: self.comm._client_addr is not None
+                    and self.comm._client_addr[1] == second.getsockname()[1],
+                    timeout=1.0,
+                ),
+                "新连接未替换旧连接",
+            )
+
+            first.settimeout(1.0)
+            try:
+                data = first.recv(1024)
+            except OSError:
+                data = b""
+            self.assertEqual(data, b"", "旧连接应已被关闭")
+            self.assertTrue(self.comm.isLinkUp())
+
+            # 新连接可用：能收到心跳
+            second.settimeout(1.0)
+            buffer = LineBuffer()
+            heartbeats = []
+            self.comm.sendHeartbeat()
+            while not heartbeats:
+                chunk = second.recv(4096)
+                self.assertTrue(chunk, "新连接应能收到心跳")
+                for line in buffer.feed(chunk):
+                    message = Message.decode(line)
+                    if message.msg_type == "heartbeat":
+                        heartbeats.append(message)
+            self.assertEqual(heartbeats[0].task_id, 1)
+        finally:
+            first.close()
+            second.close()
 
 
 class TestClientModeReconnect(unittest.TestCase):

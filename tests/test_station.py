@@ -1,17 +1,22 @@
 # =====================================================================
 # 文件标注（新增注释块，作者原有 docstring 与逻辑均未改动）
 # 职责：以 FakeComm/FakeVoice 驱动 GroundStation，验证正常流转、ack 超时、机载拒绝、
-#     降落相位、FOLLOW 失败、非法/仅地面状态被忽略、status 缺 pose 丢弃、
-#     协议不匹配播报、断链回到 IDLE。
+#     降落相位、FOLLOW 失败/退出、非法/仅地面状态被忽略、status 缺 pose 丢弃、
+#     协议不匹配播报、断链回到 IDLE、任务执行中拒绝新指令、执行超时、
+#     runEventLoop 主循环与 EOF 退出、终端状态行 stale/TTY 渲染。
 # 依赖/被调用：由 `python3 -m unittest discover tests` 发现执行；
 #     依赖 ground_station.station.GroundStation、comm.TaskDispatchResult、
 #     ground_station.models、parser.CommandParser。
 # 接口契约：§2.2 ack、§2.3 status、§4 状态机、§5 超时/断链、§6.2 相位、§7 版本播报。
-# 对外接口：无（测试类 TestGroundStationFlow）。
+# 对外接口：无（测试类 TestGroundStationFlow / TestGroundStationGuardrails /
+#     TestRunEventLoop / TestDisplayStatus）。
 # =====================================================================
 """地面站状态机测试：正常流转、ack 超时、拒绝、FOLLOW 失败。"""
 
+import threading
+import time
 import unittest
+from unittest.mock import patch
 
 from ground_station.comm import TaskDispatchResult
 from ground_station.models import GroundState, Message, TaskState, TaskType
@@ -166,55 +171,12 @@ class TestGroundStationFlow(unittest.TestCase):
         self.assertIs(station.current_task, task)
         station.processStatus(status_message(task.task_id, TaskState.RUNNING))
         station.handleText("退出跟随")
-        # 原跟随任务被取消，随后下发 STOP 等待机载确认
+        self.assertIsNone(station.current_task)
         self.assertEqual(task.state, TaskState.CANCELED)
-        self.assertEqual(len(comm.sent), 2)
-        stop_task = station.current_task
-        self.assertIsNotNone(stop_task)
-        self.assertEqual(stop_task.task_type, TaskType.STOP)
-        self.assertAlmostEqual(stop_task.params["target_task_id"], float(task.task_id))
-        self.assertTrue(any("地面已退出跟随" in text for text in voice.spoken))
-
-    def test_follow_exit_stop_confirmation(self):
-        # 机载以 STOP 自身终态 3 作为明确的停止确认
-        station, comm, voice = make_station()
-        station.handleText("跟着我")
-        follow = station.current_task
-        station.processStatus(status_message(follow.task_id, TaskState.RUNNING))
-        station.handleText("退出跟随")
-        stop = station.current_task
-        self.assertEqual(stop.task_type, TaskType.STOP)
-        station.processStatus(status_message(stop.task_id, TaskState.RUNNING, seq=2))
-        station.processStatus(status_message(stop.task_id, TaskState.SUCCEEDED, seq=3))
-        self.assertIsNone(station.current_task)
-        self.assertEqual(station.last_task.state, TaskState.SUCCEEDED)
-        self.assertIn("机载已停止", voice.spoken)
-
-    def test_stop_timeout_not_confirmed(self):
-        from unittest.mock import patch
-        station, comm, voice = make_station()
-        with patch("ground_station.station.time.monotonic", return_value=100):
-            station.handleText("跟着我")
-            station.handleText("退出跟随")
-        stop = station.current_task
-        self.assertEqual(stop.task_type, TaskType.STOP)
-        with patch("ground_station.station.time.monotonic", return_value=103):
-            station._check_timeouts()
-        self.assertEqual(station.last_task.state, TaskState.TIMEOUT)
-        self.assertIsNone(station.current_task)
-        self.assertIn("机载停止未确认", voice.spoken)
-
-    def test_forward_dispatches_signed_distance(self):
-        station, comm, _ = make_station()
-        station.handleText("前进三米")
         self.assertEqual(len(comm.sent), 1)
-        self.assertEqual(comm.sent[0].task_type, TaskType.FORWARD)
-        self.assertAlmostEqual(comm.sent[0].params["distance_m"], 3.0)
-
-        station2, comm2, _ = make_station()
-        station2.handleText("后退两米")
-        self.assertEqual(comm2.sent[0].task_type, TaskType.FORWARD)
-        self.assertAlmostEqual(comm2.sent[0].params["distance_m"], -2.0)
+        self.assertIn("机载停止未确认", voice.spoken[-1])
+        station.processStatus(status_message(task.task_id, TaskState.RUNNING, seq=2))
+        self.assertEqual(task.state, TaskState.CANCELED)
 
     def test_follow_deadline_is_local_and_does_not_slide(self):
         from unittest.mock import patch
@@ -308,11 +270,211 @@ class TestGroundStationFlow(unittest.TestCase):
         station.handleText("起飞一米二")
         self.assertIsNotNone(station.current_task)
 
+        task = station.current_task
         station._enqueue_link(False)
         station._drain_events()
         self.assertEqual(station.state, GroundState.IDLE)
         self.assertIsNone(station.current_task)
+        self.assertIs(station.last_task, task)
+        self.assertEqual(station.last_task.state, TaskState.TIMEOUT)
         self.assertIn("链路断开", voice.spoken)
+
+
+class ScriptedVoice(FakeVoice):
+    """按脚本返回识别文本；脚本耗尽后置 at_eof，供 runEventLoop 退出。"""
+
+    def __init__(self, texts=()):
+        super().__init__()
+        self.texts = list(texts)
+        self.start_count = 0
+        self.stop_count = 0
+
+    def startCapture(self):
+        self.start_count += 1
+
+    def stopCapture(self):
+        self.stop_count += 1
+
+    def recognize(self, timeout=0.2):
+        if self.texts:
+            return self.texts.pop(0)
+        self.at_eof = True
+        return None
+
+
+class TestGroundStationGuardrails(unittest.TestCase):
+    def test_new_command_while_task_running_is_rejected(self):
+        station, comm, voice = make_station()
+        station.handleText("起飞一米二")
+        station.handleText("右转90度")
+
+        self.assertEqual(len(comm.sent), 1)
+        self.assertEqual(station.state, GroundState.FLYING)
+        self.assertIn("当前任务尚未结束", voice.spoken)
+
+    def test_exit_follow_phrase_while_idle_does_not_start_follow(self):
+        # 「退出跟随」包含关键词「跟随」；空闲时必须拦下，不能被解析成新 FOLLOW 任务。
+        station, comm, voice = make_station()
+        station.handleText("退出跟随")
+
+        self.assertEqual(comm.sent, [])
+        self.assertEqual(station.state, GroundState.IDLE)
+        self.assertIsNone(station.current_task)
+        self.assertIn("当前没有跟随任务", voice.spoken)
+
+    def test_non_follow_task_execution_timeout_sets_task_timeout(self):
+        # 契约 §5：执行超时地面置 state=5 并回 IDLE（与 §4 的 2→5 冲突已标 TODO）。
+        station, comm, voice = make_station()
+        with patch("ground_station.station.time.monotonic", return_value=100.0):
+            station.handleText("起飞一米二")
+        self.assertEqual(station.state, GroundState.FLYING)
+
+        with patch("ground_station.station.time.monotonic", return_value=130.0):
+            station._check_timeouts()
+
+        self.assertEqual(station.last_task.state, TaskState.TIMEOUT)
+        self.assertEqual(station.state, GroundState.IDLE)
+        self.assertIsNone(station.current_task)
+        self.assertIn("执行超时，机载停止未确认", voice.spoken)
+
+    def test_negated_command_is_not_dispatched(self):
+        station, comm, voice = make_station()
+        station.handleText("不要后退三米")
+
+        self.assertEqual(comm.sent, [])
+        self.assertEqual(station.state, GroundState.IDLE)
+        self.assertIn("没听懂，请再说一次", voice.spoken)
+
+    def test_status_for_other_task_is_ignored(self):
+        station, _, _ = make_station()
+        station.handleText("起飞一米二")
+        task = station.current_task
+
+        station.processStatus(status_message(task.task_id + 1, TaskState.SUCCEEDED, seq=2))
+        self.assertEqual(task.state, TaskState.ACCEPTED)
+        self.assertIs(station.current_task, task)
+
+    def test_link_up_event_sets_flag_without_reset(self):
+        station, _, voice = make_station()
+        station.handleText("起飞一米二")
+
+        station._enqueue_link(True)
+        station._drain_events()
+
+        self.assertTrue(station.link_up)
+        self.assertIsNotNone(station.current_task)
+        self.assertNotIn("链路断开", voice.spoken)
+
+
+class TestRunEventLoop(unittest.TestCase):
+    def _run_loop(self, station, timeout=2.0):
+        thread = threading.Thread(target=station.runEventLoop, daemon=True)
+        thread.start()
+        thread.join(timeout)
+        if thread.is_alive():
+            station.stop()
+            thread.join(timeout)
+        self.assertFalse(thread.is_alive(), "runEventLoop 未按时退出")
+        return thread
+
+    def test_event_loop_processes_input_and_status_then_exits_on_eof(self):
+        comm = FakeComm(ok_result())
+        voice = ScriptedVoice(["右转90度"])
+        station = GroundStation(
+            comm,
+            voice,
+            CommandParser(),
+            auto_confirm=True,
+            exit_on_eof=True,
+            status_interval=10.0,
+        )
+        # handleText 分配的首个 task_id 是 1001；按 §4 合法流转预置 RUNNING→SUCCEEDED。
+        station._enqueue_status(status_message(1001, TaskState.RUNNING, seq=2))
+        station._enqueue_status(status_message(1001, TaskState.SUCCEEDED, seq=3))
+
+        self._run_loop(station)
+
+        self.assertEqual(len(comm.sent), 1)
+        self.assertEqual(station.last_task.task_type, TaskType.TURN)
+        self.assertEqual(station.last_task.state, TaskState.SUCCEEDED)
+        self.assertEqual(station.state, GroundState.PATROL)
+        self.assertEqual(voice.start_count, 1)
+        self.assertEqual(voice.stop_count, 1)
+
+    def test_event_loop_exits_immediately_at_eof_with_no_task(self):
+        comm = FakeComm(ok_result())
+        voice = ScriptedVoice([])
+        station = GroundStation(
+            comm,
+            voice,
+            CommandParser(),
+            auto_confirm=True,
+            exit_on_eof=True,
+            status_interval=10.0,
+        )
+
+        self._run_loop(station)
+
+        self.assertEqual(comm.sent, [])
+        self.assertEqual(station.state, GroundState.IDLE)
+
+
+class FakeTty:
+    def __init__(self):
+        self.written = []
+
+    def write(self, text):
+        self.written.append(text)
+
+    def flush(self):
+        pass
+
+    def isatty(self):
+        return True
+
+    def text(self):
+        return "".join(self.written)
+
+
+class TestDisplayStatus(unittest.TestCase):
+    def test_non_tty_logs_line_with_stale_and_phase(self):
+        station, _, _ = make_station()
+        station.handleText("降落到七号码")
+        task = station.current_task
+        station.processStatus(
+            status_message(task.task_id, TaskState.RUNNING, seq=2, phase="ALIGN")
+        )
+        station._last_status_at = time.monotonic() - 1.0
+        station.status_interval = 0.0
+
+        with patch("ground_station.station.sys.stdout.isatty", return_value=False):
+            with self.assertLogs("ground.station", level="INFO") as logs:
+                station.displayStatus()
+
+        line = "\n".join(logs.output)
+        self.assertIn("status=stale", line)
+        self.assertIn("phase=ALIGN", line)
+        self.assertIn("link=UP", line)
+        self.assertIn("dist=", line)
+
+    def test_tty_line_uses_ansi_stale_highlight_and_close_newline(self):
+        station, _, _ = make_station()
+        station.handleText("起飞一米二")
+        task = station.current_task
+        station.processStatus(status_message(task.task_id, TaskState.RUNNING, seq=2))
+        station._last_status_at = time.monotonic() - 1.0
+        station.status_interval = 0.0
+
+        fake = FakeTty()
+        with patch("ground_station.station.sys.stdout", fake):
+            station.displayStatus()
+            station.close()
+
+        output = fake.text()
+        self.assertIn("\r\033[K", output)
+        self.assertIn("\033[33m", output)
+        self.assertIn("status=stale", output)
+        self.assertTrue(output.endswith("\n"))
 
 
 if __name__ == "__main__":
