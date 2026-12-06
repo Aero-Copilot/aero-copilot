@@ -44,6 +44,7 @@ from .models import (
     validate_status,
 )
 from .parser import CommandParser, is_follow_exit, is_stop_command
+from .text_clean import clean_sensevoice
 from .voice import VoiceManager
 
 logger = logging.getLogger("ground.station")
@@ -128,21 +129,27 @@ class GroundStation:
         return self._next_task_id
 
     def handleText(self, text: str) -> None:
-        """一句识别文本 → 解析 → 二次确认 → 下发。"""
-        text = (text or "").strip()
-        if not text:
+        """一句识别文本 → 清洗 SenseVoice 标记 → 解析 → 二次确认 → 下发。"""
+        raw = (text or "").strip()
+        if not raw:
             return
-        logger.info("识别文本：%s", text)
+        logger.info("识别文本：%s", raw)  # 日志保留原始识别串（含标记）
 
-        if is_follow_exit(text):
+        clean = clean_sensevoice(raw)  # 界面/解析/播报用干净文本
+        if not clean:
+            self.voice.speak("没听懂，请再说一次")
+            logger.warning("清洗后为空，忽略该识别结果")
+            return
+
+        if is_follow_exit(clean):
             if not self.exitFollow():
                 self.voice.speak("当前没有可退出的跟随任务")
             return
 
-        if is_stop_command(text):
+        if is_stop_command(clean):
             current = self.current_task
             if current is not None and current.task_type is not TaskType.STOP:
-                self.requestStop(current.task_id, source_text=text)
+                self.requestStop(current.task_id, source_text=raw)
             else:
                 self.voice.speak("当前没有可停止的任务")
             return
@@ -152,7 +159,7 @@ class GroundStation:
             logger.warning("拒绝新指令：任务 %s 仍在执行", self.current_task.task_id)
             return
 
-        result = self.parser.parse(text, self.nextTaskId())
+        result = self.parser.parse(clean, self.nextTaskId())
         if not result.ok:
             self.voice.speak("没听懂，请再说一次")
             logger.warning("解析失败：%s", result.error)
@@ -160,6 +167,7 @@ class GroundStation:
 
         task = result.task
         assert task is not None
+        task.source_text = raw  # source_text 保留原始识别串，便于追溯
         if not self.parser.requestConfirmation(task, confirm=self.voice.ask_confirmation):
             self.voice.speak("已取消")
             logger.info("用户取消 %s", task.task_type.value)
