@@ -29,6 +29,11 @@ from typing import Optional
 logger = logging.getLogger("ground.voice")
 
 _EOF = object()
+_BLANK = object()  # 空行哨兵：--mic 模式下用「回车」触发录音
+
+# 供 asr_http.MicRecognizer 等上层识别原始输入项。
+EOF = _EOF
+BLANK_LINE = _BLANK
 
 
 class SpeechRecognizer(ABC):
@@ -65,12 +70,13 @@ class SpeechRecognizer(ABC):
 class KeyboardRecognizer(SpeechRecognizer):
     """键盘兜底：一行文本 = 一次识别结果。单线程泵 stdin，避免多处读 stdin。"""
 
-    def __init__(self, prompt: str = "语音> ") -> None:
+    def __init__(self, prompt: str = "语音> ", blank_token: bool = False) -> None:
         self._queue: "queue.Queue[object]" = queue.Queue()
         self._prompt = prompt
         self._capturing = False
         self._pump_started = False
         self._eof = False
+        self._blank_token = blank_token
         self._lock = threading.Lock()
 
     def startCapture(self) -> None:
@@ -91,6 +97,8 @@ class KeyboardRecognizer(SpeechRecognizer):
                 text = line.strip()
                 if text:
                     self._queue.put(text)
+                elif self._blank_token:
+                    self._queue.put(_BLANK)
         finally:
             self._eof = True
             self._queue.put(_EOF)
@@ -99,7 +107,8 @@ class KeyboardRecognizer(SpeechRecognizer):
         """测试/脚本注入。"""
         self._queue.put(text)
 
-    def recognize(self, timeout: float = 0.2) -> Optional[str]:
+    def read_item(self, timeout: float = 0.2):
+        """读取一个原始输入项：文本 / 空行哨兵，EOF 或队列空返回 None。"""
         if not self._capturing:
             return None
         try:
@@ -109,7 +118,15 @@ class KeyboardRecognizer(SpeechRecognizer):
         if item is _EOF:
             self._eof = True
             return None
+        if item is _BLANK:
+            return _BLANK
         return str(item)
+
+    def recognize(self, timeout: float = 0.2) -> Optional[str]:
+        item = self.read_item(timeout)
+        if item is None or item is _BLANK:
+            return None
+        return item
 
     def askYesNo(self, prompt: str, timeout: float = 30.0) -> bool:
         if self._prompt:
@@ -122,6 +139,9 @@ class KeyboardRecognizer(SpeechRecognizer):
         if item is _EOF:
             self._eof = True
             print("N（输入结束）")
+            return False
+        if item is _BLANK:
+            print("N")
             return False
         answer = str(item).strip().lower()
         print(answer)

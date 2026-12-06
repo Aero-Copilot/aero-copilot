@@ -27,6 +27,7 @@ import sys
 import time
 from typing import Mapping, Optional, Sequence, Tuple
 
+from .asr_http import select_asr
 from .comm import CommLink
 from .mock_onboard import MockOnboard
 from .parser import CommandParser
@@ -81,7 +82,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "默认取 %s" % ENV_MODE,
     )
     parser.add_argument("--mock", action="store_true", help="同时启动假机载端（仅 server 模式）")
-    parser.add_argument(
+    inputs = parser.add_mutually_exclusive_group()
+    parser.add_argument('--mic', action='store_true', help='配合 --asr URL：按回车录制 3 秒麦克风音频')
+    inputs.add_argument("--asr", metavar="URL", help="ASR 服务根地址；默认输入 WAV 路径，可用 --mic 切换为麦克风")
+    inputs.add_argument(
         "--keyboard",
         action="store_true",
         help="用键盘输入模拟语音识别（无 macOS 原生识别时自动降级）",
@@ -141,7 +145,10 @@ def wait_for_link(comm: CommLink, timeout: float = 3.0) -> bool:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    args = build_arg_parser().parse_args(argv)
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    if args.mic and args.asr is None:
+        parser.error('--mic 必须配合 --asr URL 使用')
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
         format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
@@ -158,7 +165,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 2
 
     tts = TextToSpeech(enabled=not args.no_tts)
-    recognizer = build_default_recognizer(prefer_keyboard=args.keyboard)
+    recognizer = (select_asr(args.asr, mic=args.mic) if args.asr is not None
+                  else build_default_recognizer(prefer_keyboard=args.keyboard))
     voice = VoiceManager(recognizer, tts)
     command_parser = CommandParser(requireConfirmation=not args.auto_confirm)
 
