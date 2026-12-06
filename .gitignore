@@ -45,3 +45,7 @@ env/
 /vision/out/
 /uploads/
 node_modules/
+
+# 团队同步包内的 Windows Python 运行时与工具缓存（不入库）
+vicon_web/python310/
+.workbuddy/
