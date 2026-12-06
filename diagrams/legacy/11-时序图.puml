@@ -1,0 +1,172 @@
+@startuml 11-时序图
+' 旧版，被团队 12/06 版取代（归档保留，不再作为主版本）
+'============================================================
+' 语音指令 → 任务下发 → 机载执行 → 状态回传 全链路时序
+' 依据：11-地面与机载接口契约-20261204.md §5 / §6
+' 参与者：中文角色名（英文类名）
+'============================================================
+skinparam backgroundColor #FFFFFF
+skinparam defaultFontName "PingFang SC"
+skinparam defaultFontSize 13
+skinparam dpi 93
+skinparam shadowing false
+skinparam sequenceMessageAlign left
+skinparam responseMessageBelowArrow true
+skinparam maxMessageSize 240
+skinparam ParticipantPadding 12
+skinparam BoxPadding 12
+
+skinparam participant {
+  BackgroundColor #D7E9F8
+  BorderColor #6E9FC1
+  FontColor #17456B
+  FontStyle bold
+}
+skinparam actor {
+  BackgroundColor #FFFFFF
+  BorderColor #6E9FC1
+  FontColor #17456B
+}
+skinparam sequence {
+  ArrowColor #4F7FA3
+  ArrowFontColor #17456B
+  ArrowFontSize 12
+  LifeLineBorderColor #9DBDD4
+  LifeLineBackgroundColor #F4FAFE
+  GroupBorderColor #6E9FC1
+  GroupBackgroundColor #F3F9FE
+  GroupFontColor #17456B
+  DividerBackgroundColor #EAF4FC
+  DividerBorderColor #6E9FC1
+}
+skinparam noteBackgroundColor #FFF9E3
+skinparam noteBorderColor #D9B44A
+skinparam noteFontColor #6B4E12
+
+title 图 11-2  语音指令下发与执行时序（含超时重发 / 断链处理）
+
+actor "操作员" as OP
+
+box "地面 RDK · TCP 服务端 0.0.0.0:9527" #E8F2FB
+participant "语音模块\n（VoiceManager）" as VM
+participant "指令解析\n（CommandParser）" as CP
+participant "地面站主控\n（GroundStation）" as GS
+participant "通信链路\n（CommLink）" as CL
+end box
+
+box "机载 RDK · TCP 客户端" #E8F2FB
+participant "机载主控\n（OnboardComputer）" as OC
+participant "任务执行器\n（MissionExecutor）" as ME
+participant "降落控制\n（LandingController）" as LC
+participant "飞控接口\n（FlightController）" as FC
+participant "视觉模块\n（VisionModule）" as VZ
+end box
+
+autonumber "<b>0"
+OP -> VM : 「起飞一米二」
+activate VM
+VM -> CP : 识别文本 onRecognized(text)
+activate CP
+
+group 地面解析与校验（契约 §9-Q1 待确认归属端）
+  CP -> CP : 解析：关键词 → 任务类型 + 参数
+  CP -> CP : 校验：必填键与取值范围
+  alt 校验失败
+    CP --> GS : 拒绝原因（人读文本，仅本地播报）
+  else 校验通过
+    CP --> GS : 任务对象 TAKEOFF（height_m=1.2，编号 1001）
+    deactivate CP
+    GS -> GS : 状态置为待发（0），seq=1
+    GS -> CL : 下发 TAKEOFF（height_m=1.2，编号 1001，seq=1）
+    CL -> OC : 任务报文（单行 JSON，≤ 4 KB）
+    activate OC
+    OC -> OC : 校验任务合法性
+  end
+end
+
+alt 300 毫秒内收到确认
+  OC -> CL : 确认报文（接单，code=0，seq=1）
+  CL -> GS : 确认回调 onAck
+  GS -> GS : 状态：0 → 已接单（1）
+  OC -> ME : 受理任务
+  activate ME
+
+  group 执行期：执行中（state=2），每 200 毫秒上报
+    loop 每 200 毫秒，直到终态
+      ME -> FC : 起飞 / 转向 / 后退 / 跟随
+      activate FC
+      FC --> ME : 执行结果
+      deactivate FC
+
+      opt 任务类型为降落（契约 §6.2 四相位）
+        ME -> LC : 周期驱动 tick(pose)
+        activate LC
+        LC -> VZ : 识别降落标记
+        activate VZ
+        VZ --> LC : 水平距离 / 航向偏差
+        deactivate VZ
+        LC -> FC : 下降与对准
+        LC --> ME : 相位：爬升 → 对准 → 下降 → 触地
+        deactivate LC
+      end
+
+      ME -> OC : 状态报文（执行中，位姿，电量，错误码 0）
+      OC -> CL : 状态报文
+      CL -> GS : 状态报文
+      GS -> GS : 刷新位姿；频率低于 2 Hz 标黄
+    end
+  end
+
+  alt 任务完成
+    ME -> OC : 状态报文（成功，终态只发一次）
+    OC -> CL : 状态报文
+    CL -> GS : 状态报文
+    GS -> VM : 播报「已执行」
+    VM -> OP : 语音播报
+  else 任务失败
+    ME -> OC : 状态报文（失败，错误码 5001/5002/5003/5004/5101）
+    OC -> CL : 状态报文
+    CL -> GS : 状态报文
+    GS -> VM : 播报「失败原因」
+    VM -> OP : 语音播报
+  end
+  deactivate ME
+  deactivate OC
+
+else 300 毫秒未收到确认
+  note over CL, OC #FFF9E3
+    <b>确认超时 300 毫秒</b>
+    原样重发：同任务编号、同 seq，最多 <b>3 次</b>
+    第 3 次仍失败（约 1.2 秒）→ 地面置超时（state=5）
+    播报「指令未送达」，<b>不静默重试</b>
+  end note
+  CL -> OC : 重发任务 3 次（同 seq，供去重）
+  OC -> OC : 重复（编号, seq）只补发确认，不重复执行
+  GS -> GS : 状态置为超时（5）
+  GS -> VM : 播报「指令未送达」
+  deactivate OC
+end
+
+== 执行超时与急停 ==
+note over GS
+  执行预算：起飞 30 秒 · 转向 15 秒 · 后退 30 秒
+  降落 90 秒 · 跟随持续到取消或目标丢失 3 秒
+  超预算 → 地面置超时（state=5）并播报；
+  机载收到取消指令 → 任务执行器 stop() 悬停
+end note
+
+== 心跳与断链 ==
+note over CL, OC
+  双向心跳 1 Hz（携带状态与协议版本）
+  任一方向 <b>3 秒无任何消息 → 判链路断开</b>
+  地面：置空闲并播报断链
+  机载：按 §9-Q3 策略（悬停 / 原地降落 / 返航，待定）
+end note
+CL -> OC : 心跳 ×1 Hz
+OC -> CL : 心跳 ×1 Hz
+note over CL
+  断链后重连退避 1 秒 / 2 秒 / 5 秒（上限 5 秒）
+  每次重连先发心跳握手，再补发未确认任务
+end note
+
+@enduml

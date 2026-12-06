@@ -1,0 +1,337 @@
+@startuml 11-类图
+' 旧版，被团队 12/06 版取代（归档保留，不再作为主版本）
+'============================================================
+' 无人机 + 机器狗协同 · 地面/机载子系统类图
+' 依据：11-地面与机载接口契约-20261204.md (v1.0)
+' 类名与成员保留英文标识符，其余说明全部中文
+' 每个分区右上角有一个标题块（分区名 + 一句话用途）
+'============================================================
+skinparam backgroundColor #FFFFFF
+skinparam defaultFontName "PingFang SC"
+skinparam defaultFontSize 13
+skinparam dpi 90
+skinparam shadowing false
+skinparam packageStyle rectangle
+skinparam linetype ortho
+skinparam nodesep 20
+skinparam ranksep 38
+skinparam padding 4
+
+skinparam package {
+  BackgroundColor #EAF4FC
+  BorderColor #6E9FC1
+  FontColor #17456B
+  FontStyle bold
+  FontSize 15
+}
+skinparam class {
+  BackgroundColor #FFFFFF
+  BorderColor #6E9FC1
+  HeaderBackgroundColor #CFE4F7
+  FontColor #1F2937
+  ArrowColor #5A87A8
+  StereotypeFontColor #17456B
+}
+skinparam classHeaderBackgroundColor #CFE4F7
+skinparam classAttributeIconSize 0
+skinparam arrowFontSize 12
+skinparam arrowFontColor #17456B
+skinparam noteBackgroundColor #FFF9E3
+skinparam noteBorderColor #D9B44A
+
+title 图 11-1  地面 / 机载子系统类图（接口契约 v1.0）
+
+'------------------------------------------------------------
+package " " as P_GROUND #EAF4FC {
+
+  class " <b>地面子系统（地面 RDK）</b>\n跑在电脑端：收语音、解析成指令、把任务发给飞机，并显示飞行状态" as T_GROUND #D7E9F8
+  hide T_GROUND members
+  hide T_GROUND circle
+
+  class "GroundStation\n<size:14>«地面站主控制器»</size>" as GroundStation {
+    - link: CommLink
+    - parser: CommandParser
+    - voice: VoiceManager
+    - state: GroundState
+    - currentTaskId: int
+    - seq: int
+    - retryCount: int
+    - lastRecvTs: long
+    --
+    + onVoiceText(text: String): void
+    + submitTask(task: MissionTask): boolean
+    + onAck(taskId: int, accepted: boolean, code: int): void
+    + onStatus(taskId: int, state: int, pose: Pose): void
+    + onAckTimeout(taskId: int): void
+    + onLinkLost(): void
+    + speak(text: String): void
+  }
+
+  class "CommLink\n<size:14>«通信链路（接口抽象）»</size>" as CommLink {
+    - host: String
+    - port: int
+    - alive: boolean
+    --
+    + connect(host: String, port: int): boolean
+    + sendNdjson(msg: MissionTask, seq: int): boolean
+    + recvLoop(): void
+    + isLinkAlive(): boolean
+    + reconnectWithBackoff(): void
+  }
+
+  class "CommandParser\n<size:14>«指令解析»</size>" as CommandParser {
+    - keywords: Map<String, TaskType>
+    - requireConfirm: boolean
+    --
+    + parse(text: String): MissionTask
+    + validate(taskType: TaskType, params: Map<String,double>): int
+    + requestConfirmation(task: MissionTask): boolean
+  }
+
+  class "VoiceManager\n<size:14>«语音模块»</size>" as VoiceManager {
+    - asrEngine: Object
+    - ttsEnabled: boolean
+    --
+    + startListening(): void
+    + onRecognized(text: String): void
+    + speak(text: String): void
+  }
+}
+
+'------------------------------------------------------------
+package " " as P_DATA #EAF4FC {
+
+  class " <b>公共数据结构</b>\n两端共用的数据格式，规定任务、状态、位姿长什么样" as T_DATA #D7E9F8
+  hide T_DATA members
+  hide T_DATA circle
+
+  class "MissionTask\n<size:14>«任务数据»</size>" as MissionTask {
+    - taskType: TaskType
+    - params: Map<String,double>
+    - sourceText: String
+    - timeoutS: double
+    - confirmed: boolean
+    --
+    + isValid(): boolean
+    + toJson(): String
+    + {static} fromJson(line: String): MissionTask
+  }
+
+  class "Pose\n<size:14>«位姿数据»</size>" as Pose {
+    - x: double
+    - y: double
+    - z: double
+    - timestamp: long
+    - distance: double
+    - yawError: double
+    --
+    + toEnu(): double[3]
+    + toJson(): String
+  }
+
+  enum "TaskType\n<size:14>«任务类型枚举»</size>" as TaskType {
+    TAKEOFF
+    TURN
+    BACK
+    LAND
+    FOLLOW
+  }
+
+  enum "GroundState\n<size:14>«地面状态枚举»</size>" as GroundState {
+    IDLE
+    PENDING
+    ACCEPTED
+    RUNNING
+    SUCCEEDED
+    FAILED
+    TIMEOUT
+    CANCELED
+    FOLLOWING
+  }
+
+  enum "LandingPhase\n<size:14>«降落相位枚举»</size>" as LandingPhase {
+    CLIMB
+    ALIGN
+    DESCENT
+    TOUCH
+  }
+}
+
+'------------------------------------------------------------
+package " " as P_ONBOARD #EAF4FC {
+
+  class " <b>机载子系统（机载 RDK）</b>\n装在飞机上：收任务、控制飞控执行、往地面回传状态" as T_ONBOARD #D7E9F8
+  hide T_ONBOARD members
+  hide T_ONBOARD circle
+
+  class "OnboardComputer\n<size:14>«机载主控»</size>" as OnboardComputer {
+    - link: CommLink
+    - executor: MissionExecutor
+    - protocolVersion: String
+    - lastRecvTs: long
+    --
+    + onTask(task: MissionTask, seq: int): void
+    + onHeartbeat(): void
+    + sendAck(taskId: int, accepted: boolean, code: int): void
+    + reportStatus(state: int, phase: String): void
+    + onLinkLost(): void
+  }
+
+  class "MissionExecutor\n<size:14>«任务执行器»</size>" as MissionExecutor {
+    - task: MissionTask
+    - state: int
+    - seenSeq: Set<long>
+    - startTs: long
+    --
+    + accept(task: MissionTask): int
+    + run(): void
+    + tick(): void
+    + isDuplicate(taskId: int, seq: int): boolean
+    + finish(state: int, errorCode: int): void
+    + cancel(): void
+  }
+
+  class "LandingController\n<size:14>«降落控制»</size>" as LandingController {
+    - phase: LandingPhase
+    - markerId: int
+    - maxDescentMps: double
+    - phaseStartTs: long
+    --
+    + start(markerId: int, maxDescentMps: double): void
+    + tick(pose: Pose): int
+    + confirmLanded(): boolean
+    + abort(): void
+  }
+
+  class "FlightController\n<size:14>«飞控接口»</size>" as FlightController {
+    - pose: Pose
+    - battery: double
+    - armed: boolean
+    --
+    + takeoff(heightM: double): boolean
+    + turn(angleDeg: double): boolean
+    + back(distanceM: double): boolean
+    + moveSpeedForward(vMps: double): void
+    + hover(): void
+    + stop(): void
+    + getPose(): Pose
+    + getBattery(): double
+  }
+
+  class "VisionModule\n<size:14>«视觉模块»</size>" as VisionModule {
+    - markerVisible: boolean
+    - lostSinceTs: long
+    --
+    + detectMarker(markerId: int): Pose
+    + trackTarget(): double
+    + isLost(lostTimeoutS: double): boolean
+  }
+}
+
+'------------------------------------------------------------
+package " " as P_DEVICE #F3F6F8 {
+
+  class " <b>外接设备</b>\n飞控、机器狗、定位系统这些实际硬件，通过接口接进来" as T_DEVICE #E8EDF1
+  hide T_DEVICE members
+  hide T_DEVICE circle
+
+  class "飞控（FCU）\n<size:14>«执行机构»</size>" as FCU {
+    - mode: String
+    - nedPose: double[3]
+    --
+    + setVelocity(vx: double, vy: double, vz: double): void
+    + land(): void
+    + isArmed(): boolean
+  }
+
+  class "RTK 定位\n<size:14>«定位源»</size>" as RTK {
+    - fixType: int
+    --
+    + getEnu(): double[3]
+    + isFixed(): boolean
+  }
+
+  class "RoboMaster 云台 / 底盘\n<size:14>«图传与云台»</size>" as RoboMaster {
+    - gimbalYaw: double
+    --
+    + setGimbalYaw(deg: double): void
+    + getChassisSpeed(): double
+  }
+
+  class "VICON 动捕\n<size:14>«真值参考»</size>" as VICON {
+    - frameId: long
+    --
+    + getGroundTruth(): Pose
+  }
+}
+
+'============================================================
+' 关系：依赖一律用带中文标签的虚线箭头
+'============================================================
+GroundStation ..> CommandParser : 解析语音文本
+GroundStation ..> VoiceManager : 语音识别回调
+GroundStation ..> CommLink : 下发任务 / 接收确认与状态
+CommandParser ..> MissionTask : 构造任务对象
+MissionTask ..> TaskType : 任务类型字段
+GroundStation ..> MissionTask : 分配任务编号
+
+CommLink ..> MissionTask : 序列化为单行 JSON
+CommLink ..> OnboardComputer : TCP 长连接 9527
+
+OnboardComputer ..> MissionTask : 校验任务合法性
+OnboardComputer ..> MissionExecutor : 派发任务
+OnboardComputer ..> Pose : 封装状态报文
+
+MissionExecutor ..> FlightController : 下发动作
+MissionExecutor ..> LandingController : 仅降落任务调用
+MissionExecutor ..> Pose : 每秒 5 次上报位姿
+MissionExecutor ..> TaskType : 跟随任务持续执行
+LandingController ..> LandingPhase : 降落四相位
+LandingController ..> VisionModule : 对准与触地判定
+LandingController ..> FlightController : 下降与停桨
+
+FlightController ..> FCU : 飞控 SDK 指令
+FlightController ..> RTK : 定位数据
+VisionModule ..> RoboMaster : 图传取流
+VisionModule ..> VICON : 可选：真值标定
+
+' ---------- 仅用于约束排版的隐藏连线（不渲染） ----------
+GroundStation -[hidden]right-> T_GROUND
+T_GROUND -[hidden]down-> VoiceManager
+MissionTask -[hidden]right-> T_DATA
+GroundState -[hidden]right-> T_DATA
+Pose -[hidden]right-> T_DATA
+LandingPhase -[hidden]right-> T_DATA
+T_DATA -[hidden]down-> TaskType
+OnboardComputer -[hidden]right-> T_ONBOARD
+T_ONBOARD -[hidden]down-> VisionModule
+VICON -[hidden]right-> T_DEVICE
+RoboMaster -[hidden]right-> T_DEVICE
+RTK -[hidden]right-> T_DEVICE
+FCU -[hidden]right-> T_DEVICE
+T_DEVICE -[hidden]down-> FCU
+GroundStation -[hidden]right-> OnboardComputer
+GroundStation -[hidden]down-> MissionTask
+OnboardComputer -[hidden]down-> FCU
+
+note right of GroundState
+  地面站维护 0~6 状态机
+  合法流转：0→1→2→3；0→5；1→5；2→4；2→6；1→6
+  3/4/5/6 为终态；重试必须换新任务编号
+  执行中且任务为 FOLLOW 时，界面显示 FOLLOWING
+end note
+
+note right of LandingPhase
+  降落任务的子状态，仅出现在状态报文的 phase 字段：
+  CLIMB 爬升 10 秒 → 超时错误码 5002
+  ALIGN 对准 20 秒 → 超时错误码 5003
+  DESCENT 下降 30 秒 → 超时错误码 5003
+  TOUCH 触地 10 秒 → 超时错误码 5004
+end note
+
+note bottom of TaskType
+  FOLLOW 为契约新增的任务类型（§6.1）
+  必填参数：跟随距离 follow_distance_m；其余 3 项可选
+end note
+
+@enduml
